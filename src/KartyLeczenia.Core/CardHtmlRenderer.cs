@@ -48,7 +48,7 @@ public static class CardHtmlRenderer
             .clinic-stamp {display:block;margin:auto;max-width:100%;max-height:16mm;width:auto;height:auto}
             .caption {font-size:8pt;line-height:1.15;margin-top:1mm}.date {padding:4mm 2mm 0;line-height:1.6}.number {font-size:10pt;font-weight:bold}.execution {font-size:9pt;margin:2mm 0 2mm 6mm}
             table {width:100%;border-collapse:collapse;table-layout:fixed} th,td {border:.3mm solid #111;overflow-wrap:anywhere;padding:1mm;line-height:1.13;vertical-align:top}
-            th {font-weight:normal;text-align:center;vertical-align:middle;font-size:8.3pt} thead {display:table-header-group} tr {break-inside:avoid;page-break-inside:avoid}
+            th {font-weight:normal;text-align:center;vertical-align:middle;font-size:8.3pt} thead {display:table-header-group} tr {break-inside:auto;page-break-inside:auto}
             tbody td {height:8mm;font-size:8pt} .group {height:12mm;font-size:8.6pt} .columns {height:29mm} .lp {text-align:center} .empty td {height:7.5mm}
             /* Move the entire closing section to the next page when it doesn't fit. */
             .print-footer {position:relative;break-inside:avoid;page-break-inside:avoid}
@@ -60,7 +60,7 @@ public static class CardHtmlRenderer
             .signature {padding:0 8mm;min-height:10mm}.signature small {display:block;font-size:8pt}.results {border-top:.3mm solid #222;margin-top:2mm;padding-top:1mm;font-size:9pt}.footnote {font-size:7.5pt;margin-top:1mm}
             .tools {font-size:12px;background:#eef2f6;border:1px solid #cbd5e1;padding:10px;margin-bottom:12px} .source {font-size:12px;overflow-wrap:anywhere}
             @media screen {body {background:#e2e8f0;padding:20px}.sheet {width:297mm;min-height:210mm;background:white;padding:7mm;box-shadow:0 2px 15px #0002}.tools{max-width:283mm;margin:0 auto 12px}}
-            @media print {.tools {display:none!important}.sheet {width:100%;padding:0;box-shadow:none}}
+            @media print {.tools {display:none!important}.sheet {width:100%;padding:0;box-shadow:none} table,tbody {break-inside:auto;page-break-inside:auto} thead {break-inside:avoid;page-break-inside:avoid} tr.empty {break-inside:avoid;page-break-inside:avoid}}
             </style></head><body>
             """);
         html.Append("<div class='sheet'>");
@@ -248,9 +248,7 @@ public static class CardHtmlRenderer
         html.Append($"<div class='results'>IV. Wyniki badań uzupełniających: {Fill("Wyniki badań")}</div><div class='footnote'>*) W przypadku zwierząt znajdujących się w rejestrze zwierząt gospodarskich oznakowanych.</div>");
         if (showStamp)
         {
-            string heightStyle = doctorStampHeightMm is >= 1 and <= 150
-                ? " style='height:" + doctorStampHeightMm.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) + "mm'"
-                : "";
+            string heightStyle = " style='height:" + stampHeight.ToString(System.Globalization.CultureInfo.InvariantCulture) + "mm;max-width:58%;object-fit:contain'";
             html.Append($"<img class='doctor-stamp'{heightStyle} alt='Pieczątka lekarza' src='data:image/png;base64,{Convert.ToBase64String(stamp!)}'>");
         }
         html.Append("</div></div>");
