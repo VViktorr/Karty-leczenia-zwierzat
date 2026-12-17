@@ -10,7 +10,7 @@ namespace KartyLeczenia.ReactKL;
 /// React is the only user-facing application. WinForms supplies only the native
 /// top-level window required to host WebView2. No legacy forms or AntdUI types.
 /// </summary>
-internal sealed class ReactWindow : Form
+internal sealed partial class ReactWindow : Form
 {
     private const string Origin = "https://kartyleczenia.local/";
     private readonly WebView2 web = new() { Dock = DockStyle.Fill };
@@ -397,7 +397,7 @@ internal sealed class ReactWindow : Form
                 return;
             }
             cancel = new CancellationTokenSource(action is "backupDatabase" or "restoreDatabase"
-                ? TimeSpan.FromMinutes(45) : action is "printCard" or "saveCardPdf" or "emailCardPdf" or "savePricePdf"
+                ? TimeSpan.FromMinutes(45) : action is "printCard" or "saveCardPdf" or "emailCardPdf" or "savePricePdf" or "statementPdf"
                     ? TimeSpan.FromMinutes(3) : action == "missingCatalogueProducts"
                     ? TimeSpan.FromMinutes(2) : action == "installUpdate"
                     ? TimeSpan.FromMinutes(15) : action == "publishPendingUpdate"
@@ -1317,6 +1317,8 @@ internal sealed class ReactWindow : Form
         }
         var options = subiekt.Load().Options ??
             throw new InvalidOperationException("Brak konfiguracji Subiekta. Uzupełnij ustawienia połączenia.");
+        if (action is "statementPayers" or "statementRows" or "statementPdf")
+            return await StatementAsync(options, action, root, token);
         if (action == "documentTreatmentCards")
         {
             if (archive.Load().Options is null) return Array.Empty<object>();

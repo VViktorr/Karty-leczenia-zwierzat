@@ -1,3 +1,4 @@
+import Statements from "./Statements";
 import {BookOutlined, CalendarOutlined, FileTextOutlined, FolderOpenOutlined, MedicineBoxOutlined, SettingOutlined, TagsOutlined} from "@ant-design/icons";
 import ExpandableTextArea from "./ExpandableTextArea";
 import WithdrawalAssistant from "./WithdrawalAssistant";
@@ -46,7 +47,7 @@ const CardPdfPreview = lazy(() => import("./CardPdfPreview"));
 const FluentNavigation = lazy(() => import("./FluentNavigation")) as typeof import("./FluentNavigation").default;
 
 type PaletteName = "light" | "dark" | "sea";
-type Section = "documents" | "prices" | "catalogue" | "treatment" | "saved" | "expiry" | "settings";
+type Section = "statements" | "documents" | "prices" | "catalogue" | "treatment" | "saved" | "expiry" | "settings";
 interface DraftRow {
   index: number; product: string; replacement: string; referenceSymbol?: string; descriptionGroup?: string; countGroup?: string; symbol: string; indication: string; quantity: string; batch: string;
   species: string; defaultSpecies?: boolean; route: string; dosing: string; withdrawal: string;
@@ -136,13 +137,13 @@ function notifySavedCardsChanged() {
 
 const sections: Array<{id: Section; name: string}> = [
   {id: "saved", name: "Karty leczenia"},
-  {id: "documents", name: "Dokumenty"}, {id: "prices", name: "Cennik leków"},
+  {id: "documents", name: "Dokumenty"}, {id: "statements", name: "Rozrachunki"}, {id: "prices", name: "Cennik leków"},
   {id: "catalogue", name: "Katalog leków / ChPL"},
   {id: "treatment", name: "Karta leczenia"},
   {id: "expiry", name: "Terminy ważności"}, {id: "settings", name: "Ustawienia"}
 ];
 const sectionIcons = {
-  documents: FileTextOutlined, prices: TagsOutlined, catalogue: MedicineBoxOutlined,
+  documents: FileTextOutlined, statements: FileTextOutlined, prices: TagsOutlined, catalogue: MedicineBoxOutlined,
   treatment: BookOutlined, saved: FolderOpenOutlined, expiry: CalendarOutlined, settings: SettingOutlined
 } satisfies Record<Section, typeof FileTextOutlined>;
 function saved<T extends string>(key: string, values: readonly T[], fallback: T): T {
@@ -3463,6 +3464,7 @@ export default function App() {
             <SavedCardsPage key={subiektRevision} active={section==="saved"} initialCardId={savedCardToOpen?.id??null} initialEdit={savedCardToOpen?.edit??false}
               onInitialCardOpened={initialCardOpened}/>
           </div>}
+          {!treatmentWindow&&section==="statements"&&<Statements key={subiektRevision}/>}
           {!treatmentWindow&&showPage("prices")&&<div hidden={section!=="prices"} style={section==="prices"?{display:"contents"}:undefined}>
             <PricesPage key={subiektRevision} active={section==="prices"} toolbar={section==="prices"?sectionToolbar:null} onCatalogue={openCatalogueFromPrice}/>
           </div>}

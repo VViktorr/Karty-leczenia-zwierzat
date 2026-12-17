@@ -7,7 +7,7 @@ internal static class PdfMail
     // MAPI is synchronous and may block until the user closes the mail composer.
     // Run it on its own STA thread and keep a separate attachment file independent
     // of the print preview's temporary PDF.
-    internal static Task ComposeInBackground(string sourcePdf, string fileName, string? address)
+    internal static Task ComposeInBackground(string sourcePdf, string fileName, string? address, bool statement = false)
     {
         string directory = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -34,7 +34,7 @@ internal static class PdfMail
                     catch (IOException) { }
                     catch (UnauthorizedAccessException) { }
                 }
-                Compose(0, attachment, fileName, address);
+                Compose(0, attachment, fileName, address, statement);
                 result.TrySetResult();
             }
             catch (Exception ex)
@@ -55,7 +55,7 @@ internal static class PdfMail
     const uint MapiDialog = 0x00000008;
     const uint MapiUserAbort = 1;
 
-    internal static void Compose(nint owner, string path, string fileName, string? address)
+    internal static void Compose(nint owner, string path, string fileName, string? address, bool statement = false)
     {
         var file = new MapiFile
         {
@@ -85,8 +85,8 @@ internal static class PdfMail
 
             var message = new MapiMessage
             {
-                Subject = "Karta leczenia zwierząt",
-                Body = "Dzień dobry,\r\n\r\nw załączeniu karta leczenia zwierząt.",
+                Subject = statement ? "Informacja o stanie rozrachunków" : "Karta leczenia zwierząt",
+                Body = statement ? "Dzień dobry,\r\n\r\nw załączeniu przesyłamy informacyjne zestawienie nierozliczonych faktur. Ostatnie wpłaty mogą jeszcze nie być widoczne w zestawieniu.\r\n\r\nZ poważaniem" : "Dzień dobry,\r\n\r\nw załączeniu karta leczenia zwierząt.",
                 RecipientCount = recipientInitialized ? 1u : 0u,
                 Recipients = recipient,
                 FileCount = 1,
