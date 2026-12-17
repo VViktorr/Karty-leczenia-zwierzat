@@ -1386,6 +1386,25 @@ internal sealed class ReactWindow : Form
                 result.Truncated, result.Cached, result.LoadedAt, result.CheckedAt, result.Warning
             };
         }
+        if (action == "standaloneUnit")
+        {
+            string symbol = ReadTextField(root, "symbol", 128);
+            if (symbol.Length == 0) throw new ArgumentException("Wybierz lek.");
+            await using var db = new SqlConnection(options.BuildConnectionString());
+            await db.OpenAsync(token);
+            using var command = new SqlCommand("""
+                SELECT TOP (2) t.tw_JednMiary
+                FROM dbo.tw__Towar t
+                JOIN dbo.sl_GrupaTw g ON g.grt_Id=t.tw_IdGrupa
+                WHERE t.tw_Symbol=@symbol AND g.grt_Nazwa=@group
+                """, db) { CommandTimeout = 10 };
+            command.Parameters.Add("@symbol", System.Data.SqlDbType.NVarChar, 128).Value = symbol;
+            command.Parameters.Add("@group", System.Data.SqlDbType.NVarChar, 50).Value = options.DrugGroup;
+            await using var reader = await command.ExecuteReaderAsync(token);
+            string unit = await reader.ReadAsync(token) ? Convert.ToString(reader[0])?.Trim() ?? "" : "";
+            if (unit.Length > 0 && await reader.ReadAsync(token)) unit = "";
+            return new { unit };
+        }
         if (action == "standaloneBatches")
         {
             string symbol = ReadTextField(root, "symbol", 128);

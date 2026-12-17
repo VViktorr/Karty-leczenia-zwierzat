@@ -2013,7 +2013,7 @@ function Expiry() {
 
 type StockBatch={batch:string;remaining:number;expires:string|null;confirmed:boolean};
 
-function BatchPicker({symbol,value,onChange}:{symbol:string;value:string;onChange:(batch:string)=>void}){
+function BatchPicker({symbol,value,onChange,onReady}:{symbol:string;value:string;onChange:(batch:string)=>void;onReady:(batch?:string)=>void}){
   const [manual,setManual]=useState(false);
   const [lots,setLots]=useState<StockBatch[]>([]);
   const [loading,setLoading]=useState(true);
@@ -2023,8 +2023,12 @@ function BatchPicker({symbol,value,onChange}:{symbol:string;value:string;onChang
     const controller=new AbortController();
     setLoading(true);setFailed(false);setLots([]);
     void invoke<StockBatch[]>("standaloneBatches",{symbol},undefined,controller.signal)
-      .then(result=>{if(!controller.signal.aborted)setLots(result);})
-      .catch(()=>{if(!controller.signal.aborted)setFailed(true);})
+      .then(result=>{
+        if(controller.signal.aborted)return;
+        setLots(result);
+        onReady(result.length===1?result[0].batch:undefined);
+      })
+      .catch(()=>{if(!controller.signal.aborted){setFailed(true);onReady();}})
       .finally(()=>{if(!controller.signal.aborted)setLoading(false);});
     return ()=>controller.abort();
   },[symbol,manual]);
@@ -2043,15 +2047,17 @@ function BatchPicker({symbol,value,onChange}:{symbol:string;value:string;onChang
         "stan "+lot.remaining.toLocaleString("pl-PL",{maximumFractionDigits:4}),
         !lot.confirmed&&"stan do weryfikacji"
       ].filter(Boolean).join(" · ")}))}/>}
-    <Checkbox checked={manual} onChange={e=>{setManual(e.target.checked);onChange("");}}>
+    <Checkbox checked={manual} onChange={e=>{setManual(e.target.checked);onChange("");onReady();}}>
       Wpisz ręcznie</Checkbox>
+    {!manual&&lots.some(lot=>lot.batch===value&&lot.expires&&lot.expires<today)&&
+      <Typography.Text type="danger">Seria po terminie</Typography.Text>}
     {!manual&&!loading&&!lots.length&&<div role="status">
       {failed?"Nie udało się pobrać serii.":"Brak serii w magazynie."}</div>}
   </div>;
 }
 
 function StandaloneCardButton(){
-  const blank=()=>({rowId:crypto.randomUUID(),product:"",symbol:"",quantity:"",batch:"",manual:false});
+  const blank=()=>({rowId:crypto.randomUUID(),product:"",symbol:"",quantity:"",batch:"",unit:"",unitPending:false,batchPending:false,manual:false});
   const [open,setOpen]=useState(false);
   type OwnerOption={id:number;symbol:string;address:string};
   const [manualOwner,setManualOwner]=useState(false);
@@ -2093,6 +2099,16 @@ function StandaloneCardButton(){
   function change(index:number,patch:Partial<ReturnType<typeof blank>>){
     setItems(rows=>rows.map((row,i)=>i===index?{...row,...patch}:row));
   }
+  async function selectProduct(index:number,symbol:string){
+    const rowId=crypto.randomUUID();
+    change(index,{...blank(),rowId,symbol,unitPending:true,batchPending:true,
+      product:products.find(p=>p.symbol===symbol)?.name??""});
+    let unit="";
+    try{
+      unit=(await invoke<{unit:string}>("standaloneUnit",{symbol})).unit;
+    }catch{/* Allow manual quantity and unit when the catalogue is unavailable. */}
+    setItems(rows=>rows.map(row=>row.rowId===rowId?{...row,unit,unitPending:false}:row));
+  }
   async function start(){
     setOpen(true);setLoading(true);setError("");setWarning("");setProducts([]);
     try{
@@ -2107,7 +2123,10 @@ function StandaloneCardButton(){
     if(busy)return;
     setBusy(true);setError("");
     try{
-      await invoke("newStandaloneCard",{owner,manualOwner,ownerId:manualOwner?null:selectedOwner?.id,items});
+      await invoke("newStandaloneCard",{owner,manualOwner,ownerId:manualOwner?null:selectedOwner?.id,
+        items:items.map(({product,symbol,batch,quantity,unit})=>({
+          product,symbol,batch,quantity:[quantity.trim(),unit].filter(Boolean).join(" ")
+        }))});
       setOpen(false);resetOwner();setItems([blank()]);
     }catch(e){setError(e instanceof Error?e.message:String(e));}
     finally{setBusy(false);}
@@ -2117,7 +2136,7 @@ function StandaloneCardButton(){
     <Modal open={open} className="kl-dialog-standalone-card" width={860}
       title="Nowa karta bez dokumentu Subiekta GT" okText="Przejdź do kreatora" cancelText="Anuluj"
       confirmLoading={busy} onCancel={()=>{if(!busy){setOpen(false);resetOwner();setItems([blank()]);}}} onOk={()=>void submit()}
-      okButtonProps={{disabled:loading||!owner.trim()||items.some(r=>!r.product.trim()||!r.quantity.trim())}}>
+      okButtonProps={{disabled:loading||!owner.trim()||items.some(r=>r.unitPending||r.batchPending||!r.product.trim()||!r.quantity.trim()||!!r.unit&&!/^(?:[0-9]+(?:[,.][0-9]+)?)$/.test(r.quantity.trim()))}}>
       <div>Właściciel i adres</div>
       {manualOwner?<Input.TextArea aria-label="Właściciel i adres" rows={3} maxLength={1000}
         value={typedOwner} onChange={e=>setTypedOwner(e.target.value)}/>:
@@ -2145,13 +2164,17 @@ function StandaloneCardButton(){
               onChange={e=>change(i,{product:e.target.value,symbol:""})}/>:
               <Select showSearch loading={loading} style={{width:"100%"}} placeholder="Nazwa lub symbol leku"
                 optionFilterProp="label" options={options} value={row.symbol||undefined}
-                onChange={symbol=>change(i,{symbol,batch:"",product:products.find(p=>p.symbol===symbol)?.name??""})}/>}
-            {!warning&&<Checkbox checked={row.manual} onChange={e=>change(i,{manual:e.target.checked,product:"",symbol:"",batch:""})}>
+                onChange={symbol=>void selectProduct(i,symbol)}/>}
+            {!warning&&<Checkbox checked={row.manual} onChange={e=>change(i,{...blank(),manual:e.target.checked})}>
               Wpisz ręcznie</Checkbox>}
           </div>
-          <Input style={{alignSelf:"start"}} placeholder="Ilość z jednostką" maxLength={80} value={row.quantity}
+          <Input style={{alignSelf:"start"}} aria-label="Ilość wydana"
+            placeholder={row.unitPending?"Pobieranie…":row.unit?"Ilość":"Ilość z jednostką"}
+            inputMode={row.unit?"decimal":"text"} suffix={row.unit||undefined}
+            disabled={row.unitPending} maxLength={row.unit?60:80} value={row.quantity}
             onChange={e=>change(i,{quantity:e.target.value})}/>
           <BatchPicker key={row.symbol} symbol={row.symbol} value={row.batch}
+            onReady={batch=>setItems(rows=>rows.map(r=>r.rowId===row.rowId?{...r,batch:batch??r.batch,batchPending:false}:r))}
             onChange={batch=>change(i,{batch})}/>
           <Button danger disabled={items.length===1} onClick={()=>setItems(items.filter((_,j)=>i!==j))}>Usuń</Button>
         </div>)}
