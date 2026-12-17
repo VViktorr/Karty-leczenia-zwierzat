@@ -1386,6 +1386,27 @@ internal sealed class ReactWindow : Form
                 result.Truncated, result.Cached, result.LoadedAt, result.CheckedAt, result.Warning
             };
         }
+        if (action == "standaloneBatches")
+        {
+            string symbol = ReadTextField(root, "symbol", 128);
+            if (symbol.Length == 0 || options.WarehouseId is not > 0)
+                throw new ArgumentException("Wybierz lek i skonfiguruj magazyn.");
+            var lots = await MedicineStockService.Expiries(options, token, symbol);
+            if (lots.Select(lot => lot.ProductId).Distinct().Take(2).Count() > 1)
+                throw new InvalidOperationException("Symbol odpowiada kilku lekom.");
+            return lots.Where(lot => lot.Remaining > 0 && !string.IsNullOrWhiteSpace(lot.Batch))
+                .GroupBy(lot => lot.Batch, StringComparer.OrdinalIgnoreCase)
+                .Select(group => new
+                {
+                    batch = group.Key,
+                    remaining = group.Sum(lot => lot.Remaining),
+                    confirmed = group.All(lot => lot.DeliveriesConfirmed),
+                    expires = group.Min(lot => lot.Expires)?.ToString("yyyy-MM-dd",
+                        System.Globalization.CultureInfo.InvariantCulture)
+                })
+                .OrderBy(item => item.expires is null).ThenBy(item => item.expires)
+                .ThenBy(item => item.batch).ToArray();
+        }
         if (action == "searchStandaloneOwners")
             return await FindOwnersAsync(options, ReadTextField(root, "query", 128), null, token);
         if (action == "newStandaloneCard")

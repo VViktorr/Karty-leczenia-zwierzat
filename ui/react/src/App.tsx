@@ -134,9 +134,10 @@ function notifySavedCardsChanged() {
 }
 
 const sections: Array<{id: Section; name: string}> = [
+  {id: "saved", name: "Karty leczenia"},
   {id: "documents", name: "Dokumenty"}, {id: "prices", name: "Cennik leków"},
   {id: "catalogue", name: "Katalog leków / ChPL"},
-  {id: "treatment", name: "Karta leczenia"}, {id: "saved", name: "Zapisane karty"},
+  {id: "treatment", name: "Karta leczenia"},
   {id: "expiry", name: "Terminy ważności"}, {id: "settings", name: "Ustawienia"}
 ];
 const sectionIcons = {
@@ -2010,8 +2011,47 @@ function Expiry() {
   </>;
 }
 
+type StockBatch={batch:string;remaining:number;expires:string|null;confirmed:boolean};
+
+function BatchPicker({symbol,value,onChange}:{symbol:string;value:string;onChange:(batch:string)=>void}){
+  const [manual,setManual]=useState(false);
+  const [lots,setLots]=useState<StockBatch[]>([]);
+  const [loading,setLoading]=useState(true);
+  const [failed,setFailed]=useState(false);
+  useEffect(()=>{
+    if(!symbol||manual)return;
+    const controller=new AbortController();
+    setLoading(true);setFailed(false);setLots([]);
+    void invoke<StockBatch[]>("standaloneBatches",{symbol},undefined,controller.signal)
+      .then(result=>{if(!controller.signal.aborted)setLots(result);})
+      .catch(()=>{if(!controller.signal.aborted)setFailed(true);})
+      .finally(()=>{if(!controller.signal.aborted)setLoading(false);});
+    return ()=>controller.abort();
+  },[symbol,manual]);
+  const input=<Input aria-label="Numer serii" placeholder="Seria" maxLength={128}
+    value={value} onChange={e=>onChange(e.target.value)}/>;
+  if(!symbol)return <div>{input}</div>;
+  const today=dayjs().format("YYYY-MM-DD");
+  return <div style={{minWidth:0}}>
+    {manual?input:<Select showSearch allowClear aria-label="Seria z magazynu" style={{width:"100%"}}
+      popupMatchSelectWidth={380} loading={loading} placeholder={loading?"Pobieranie…":"Wybierz serię"}
+      optionFilterProp="label" value={value||undefined} onChange={batch=>onChange(batch??"")}
+      labelRender={({value:batch})=>String(batch)}
+      options={lots.map(lot=>({value:lot.batch,label:[
+        lot.batch,lot.expires&&("ważność "+dayjs(lot.expires).format("DD.MM.YYYY")),
+        lot.expires&&lot.expires<today&&"po terminie",
+        "stan "+lot.remaining.toLocaleString("pl-PL",{maximumFractionDigits:4}),
+        !lot.confirmed&&"stan do weryfikacji"
+      ].filter(Boolean).join(" · ")}))}/>}
+    <Checkbox checked={manual} onChange={e=>{setManual(e.target.checked);onChange("");}}>
+      Wpisz ręcznie</Checkbox>
+    {!manual&&!loading&&!lots.length&&<div role="status">
+      {failed?"Nie udało się pobrać serii.":"Brak serii w magazynie."}</div>}
+  </div>;
+}
+
 function StandaloneCardButton(){
-  const blank=()=>({product:"",symbol:"",quantity:"",batch:"",manual:false});
+  const blank=()=>({rowId:crypto.randomUUID(),product:"",symbol:"",quantity:"",batch:"",manual:false});
   const [open,setOpen]=useState(false);
   type OwnerOption={id:number;symbol:string;address:string};
   const [manualOwner,setManualOwner]=useState(false);
@@ -2099,20 +2139,20 @@ function StandaloneCardButton(){
       <Typography.Paragraph>Dodaj leki. Dla każdej serii dodaj osobną pozycję.</Typography.Paragraph>
       {warning&&<Alert type="warning" title={warning}/>}
       <div style={{maxHeight:"42vh",overflowY:"auto"}}>
-        {items.map((row,i)=><div key={i} style={{display:"grid",gridTemplateColumns:"minmax(180px,1fr) 150px 140px auto",gap:8,marginBottom:12}}>
+        {items.map((row,i)=><div key={row.rowId} style={{display:"grid",gridTemplateColumns:"minmax(180px,1fr) 150px 185px auto",gap:8,marginBottom:12}}>
           <div>
             {row.manual||warning?<Input placeholder="Nazwa leku" maxLength={512} value={row.product}
               onChange={e=>change(i,{product:e.target.value,symbol:""})}/>:
               <Select showSearch loading={loading} style={{width:"100%"}} placeholder="Nazwa lub symbol leku"
                 optionFilterProp="label" options={options} value={row.symbol||undefined}
-                onChange={symbol=>change(i,{symbol,product:products.find(p=>p.symbol===symbol)?.name??""})}/>}
-            {!warning&&<Checkbox checked={row.manual} onChange={e=>change(i,{manual:e.target.checked,product:"",symbol:""})}>
+                onChange={symbol=>change(i,{symbol,batch:"",product:products.find(p=>p.symbol===symbol)?.name??""})}/>}
+            {!warning&&<Checkbox checked={row.manual} onChange={e=>change(i,{manual:e.target.checked,product:"",symbol:"",batch:""})}>
               Wpisz ręcznie</Checkbox>}
           </div>
           <Input style={{alignSelf:"start"}} placeholder="Ilość z jednostką" maxLength={80} value={row.quantity}
             onChange={e=>change(i,{quantity:e.target.value})}/>
-          <Input style={{alignSelf:"start"}} placeholder="Seria" maxLength={128} value={row.batch}
-            onChange={e=>change(i,{batch:e.target.value})}/>
+          <BatchPicker key={row.symbol} symbol={row.symbol} value={row.batch}
+            onChange={batch=>change(i,{batch})}/>
           <Button danger disabled={items.length===1} onClick={()=>setItems(items.filter((_,j)=>i!==j))}>Usuń</Button>
         </div>)}
       </div>
@@ -3053,7 +3093,7 @@ export default function App() {
   });
   const [sectionToolbar,setSectionToolbar]=useState<HTMLDivElement|null>(null);
   const [treatmentToolbar,setTreatmentToolbar]=useState<HTMLDivElement|null>(null);
-  const [section,setSection]=useState<Section>(treatmentWindow?"treatment":"documents");
+  const [section,setSection]=useState<Section>(treatmentWindow?"treatment":"saved");
   const [subiektRevision,setSubiektRevision]=useState(0);
   const [savedCardToOpen,setSavedCardToOpen]=useState<{id:string;edit:boolean}|null>(null);
   const [draft,setDraft]=useState<Draft|null>(null);

@@ -169,7 +169,10 @@ public static class MedicineStockService
         return result;
     }
 
-    public static async Task<List<MedicineExpiry>> Expiries(ConnectionOptions options, CancellationToken token)
+    public static Task<List<MedicineExpiry>> Expiries(ConnectionOptions options, CancellationToken token)
+        => Expiries(options, token, null);
+
+    public static async Task<List<MedicineExpiry>> Expiries(ConnectionOptions options, CancellationToken token, string? symbol)
     {
         await using var connection = new SqlConnection(options.BuildConnectionString());
         await connection.OpenAsync(token);
@@ -196,6 +199,7 @@ public static class MedicineStockService
                 JOIN dbo.tw__Towar t ON t.tw_Id = stan.st_TowId
                 JOIN dbo.sl_GrupaTw g ON g.grt_Id = t.tw_IdGrupa
                 WHERE stan.st_MagId = @warehouseId AND g.grt_Nazwa = @group
+                  {(symbol is null ? "" : "AND t.tw_Symbol = @symbol")}
                 GROUP BY stan.st_TowId, t.tw_Nazwa
                 HAVING SUM(stan.st_Stan) > 0
             ),
@@ -225,6 +229,8 @@ public static class MedicineStockService
             """, connection);
         command.Parameters.Add("@warehouseId", SqlDbType.Int).Value = (object?)options.WarehouseId ?? DBNull.Value;
         command.Parameters.Add("@group", SqlDbType.NVarChar, 50).Value = options.DrugGroup;
+        if (symbol is not null)
+            command.Parameters.Add("@symbol", SqlDbType.NVarChar, 128).Value = symbol;
         var result = new List<MedicineExpiry>();
         await using var reader = await command.ExecuteReaderAsync(token);
         while (await reader.ReadAsync(token))
