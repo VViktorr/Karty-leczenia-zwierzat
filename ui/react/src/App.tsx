@@ -2274,11 +2274,11 @@ function SavedCards({active,initialCardId,initialEdit,onInitialCardOpened}:{
   }),[remote.data,shortClients]);
   useEffect(()=>{
     if(!active||!initialCardId)return;
-    let active=true;
+    const request=new AbortController();
     setTrash(false);setSelected(null);setCard(null);setEditDraft(null);setEditing(false);
-    void invoke<StoredCard>("savedCard",{id:initialCardId,trash:false})
+    void invoke<StoredCard>("savedCard",{id:initialCardId,trash:false},undefined,request.signal)
       .then(loaded=>{
-        if(!active)return;
+        if(request.signal.aborted)return;
         setSelected({
           id:initialCardId,number:loaded.fields["Nr karty"]||"",
           date:loaded.fields["Wykonanie — data i godzina"]||"",
@@ -2290,10 +2290,10 @@ function SavedCards({active,initialCardId,initialEdit,onInitialCardOpened}:{
         onInitialCardOpened();
       })
       .catch(reason=>{
-        if(active){setError(reason instanceof Error?reason.message:String(reason));
+        if(!request.signal.aborted){setError(reason instanceof Error?reason.message:String(reason));
           onInitialCardOpened();}
       });
-    return()=>{active=false;};
+    return()=>request.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   },[active,initialCardId,initialEdit]);
   const open=async (row: SavedCard) => {
