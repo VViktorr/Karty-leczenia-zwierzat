@@ -10,16 +10,13 @@ namespace KartyLeczenia.ReactKL;
 
 internal sealed partial class ReactWindow
 {
-    private sealed record OpenInvoice(int Id, string Number, string Payer, string Address,
-        string? Due, decimal Original, decimal Remaining, bool Late);
+    private sealed record Receivable(int Id, string Number, string Payer, string Address,
+        string? Due, decimal Original, decimal Remaining, bool Late, string? Created, int DaysLate);
 
-    private const string OpenSales = """
+    private const string OpenReceivables = """
         FROM dbo.nz__Finanse f
-        JOIN dbo.dok__Dokument d ON d.dok_Id=f.nzf_IdDokumentAuto
-        LEFT JOIN dbo.adr_Historia a ON a.adrh_Id=d.dok_PlatnikAdreshId
-        WHERE f.nzf_Typ=39 AND f.nzf_Podtyp=1 AND f.nzf_Wartosc>0
-          AND d.dok_NrPelny LIKE N'FS %' AND d.dok_PlatnikId>0
-          AND d.dok_Waluta='PLN'
+        LEFT JOIN dbo.adr__Ewid a ON a.adr_IdObiektu=f.nzf_IdObiektu AND a.adr_TypAdresu=1
+        WHERE f.nzf_Typ=39 AND f.nzf_TypObiektu=1 AND f.nzf_Wartosc>0
 
         """;
 
@@ -38,12 +35,12 @@ internal sealed partial class ReactWindow
                     NULLIF(LTRIM(RTRIM(a.adr_NazwaPelna)),N''),k.kh_Symbol,N''))) n(ShortName)
                 WHERE (@q=N'' OR CHARINDEX(@q,n.ShortName)>0 OR CHARINDEX(@q,k.kh_Symbol)>0
                        OR CHARINDEX(@q,a.adr_Adres)>0 OR CHARINDEX(@q,a.adr_Miejscowosc)>0
-                       OR EXISTS (SELECT 1 FROM dbo.dok__Dokument doc
-                           WHERE doc.dok_PlatnikId=k.kh_Id AND doc.dok_NrPelny LIKE N'FS %'
-                             AND CHARINDEX(@q,doc.dok_NrPelny)>0))
+                       OR EXISTS (SELECT 1 FROM dbo.nz__Finanse doc
+                           WHERE doc.nzf_TypObiektu=1 AND doc.nzf_IdObiektu=k.kh_Id AND doc.nzf_Typ=39
+                             AND doc.nzf_Wartosc>0 AND CHARINDEX(@q,doc.nzf_NumerPelny)>0))
                   AND (@onlyOpen=0 OR EXISTS (SELECT 1
-                """ + OpenSales + """
-                    AND d.dok_PlatnikId=k.kh_Id))
+                """ + OpenReceivables + """
+                    AND f.nzf_IdObiektu=k.kh_Id))
                 ORDER BY n.ShortName,k.kh_Id
                 OPTION (RECOMPILE)
                 """, db);
@@ -61,17 +58,18 @@ internal sealed partial class ReactWindow
         if (payer <= 0 || mode is not ("all" or "late" or "current"))
             throw new ArgumentException("Wybierz płatnika i zakres.");
         var today = DateTime.Today;
-        var rows = new List<OpenInvoice>();
+        var rows = new List<Receivable>();
         await using (var db = new SqlConnection(options.BuildConnectionString()))
         {
             await db.OpenAsync(token);
             using var cmd = new SqlCommand("""
-                SELECT TOP (2001) f.nzf_Id,d.dok_NrPelny,
-                    COALESCE(NULLIF(a.adrh_NazwaPelna,''),a.adrh_Nazwa,''),a.adrh_Adres,
-                    f.nzf_TerminPlatnosci,f.nzf_WartoscPierwotna,f.nzf_Wartosc
+                SELECT TOP (2001) f.nzf_Id,
+                    COALESCE(NULLIF(LTRIM(RTRIM(f.nzf_NumerPelny)),N''),NULLIF(f.nzf_Tytulem,N''),N'Bez numeru'),
+                    COALESCE(NULLIF(a.adr_NazwaPelna,''),a.adr_Nazwa,''),a.adr_Adres,
+                    f.nzf_TerminPlatnosci,f.nzf_WartoscPierwotna,f.nzf_Wartosc,f.nzf_Data
 
-                """ + OpenSales + """
-                AND d.dok_PlatnikId=@payer
+                """ + OpenReceivables + """
+                AND f.nzf_IdObiektu=@payer
                 AND (@mode='all' OR (@mode='late' AND f.nzf_TerminPlatnosci<@today)
                      OR (@mode='current' AND f.nzf_TerminPlatnosci>=@today))
                 ORDER BY f.nzf_TerminPlatnosci,f.nzf_Id
@@ -86,7 +84,9 @@ internal sealed partial class ReactWindow
                 DateTime? due = reader.IsDBNull(4) ? null : reader.GetDateTime(4).Date;
                 rows.Add(new(Convert.ToInt32(reader[0]),reader.GetString(1),reader.GetString(2),
                     Convert.ToString(reader[3]) ?? "",due?.ToString("dd.MM.yyyy"),
-                    Convert.ToDecimal(reader[5]),Convert.ToDecimal(reader[6]),due < today));
+                    Convert.ToDecimal(reader[5]),Convert.ToDecimal(reader[6]),due < today,
+                    reader.IsDBNull(7) ? null : reader.GetDateTime(7).ToString("dd.MM.yyyy"),
+                    due.HasValue ? Math.Max(0,(today-due.Value).Days) : 0));
             }
         }
         var recipient = await documents.ReadPayerEmailAsync(options,payer,token);
@@ -115,11 +115,11 @@ internal sealed partial class ReactWindow
             </style><body>{{logo}}<b>{{H(clinic.Name)}}</b><br>{{H(clinic.Address)}}<br>{{H(clinic.Phone)}}
             <h1>Informacja o stanie rozrachunków</h1>
             <b>{{H(rows[0].Payer)}}</b><br>{{H(rows[0].Address)}}
-            <p>Stan na {{today:dd.MM.yyyy}} · Faktury sprzedaży w PLN · {{range}}</p>
-            <table><thead><tr><th>Dokument</th><th>Termin płatności</th><th>Pierwotnie</th><th>Pozostało</th></tr></thead><tbody>
+            <p>Stan na {{today:dd.MM.yyyy}} · Należności w PLN · {{range}}</p>
+            <table><thead><tr><th>Data powstania</th><th>Dokument</th><th>Termin płatności</th><th>Pierwotnie</th><th>Pozostało</th></tr></thead><tbody>
             """);
         foreach(var x in rows)
-            html.Append($"<tr><td>{H(x.Number)}</td><td>{x.Due ?? "—"}</td><td>{Money(x.Original)}</td><td>{Money(x.Remaining)}</td></tr>");
+            html.Append($"<tr><td>{x.Created ?? "—"}</td><td>{H(x.Number)}</td><td>{x.Due ?? "—"}</td><td>{Money(x.Original)}</td><td>{Money(x.Remaining)}</td></tr>");
         html.Append($"</tbody></table><aside><b>Razem {Money(total)} zł</b><br>W tym po terminie {Money(overdue)} zł</aside><p>Zestawienie ma charakter informacyjny. Ostatnie wpłaty mogą jeszcze nie być widoczne.</p></body></html>");
         string name=$"Rozrachunki-{payer}-{today:yyyy-MM-dd}.pdf";
         string temporary=await CardPdfService.RenderAsync(this,html.ToString(),token,false,12,false);

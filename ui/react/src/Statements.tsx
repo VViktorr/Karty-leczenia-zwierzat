@@ -4,7 +4,7 @@ import {invoke} from "./bridge";
 
 const Viewer=lazy(()=>import("./ChplPdfViewer"));
 type Payer={id:number;name:string;symbol:string};
-type Row={id:number;number:string;payer:string;address:string;due:string|null;original:number;remaining:number;late:boolean};
+type Row={id:number;number:string;payer:string;address:string;due:string|null;original:number;remaining:number;late:boolean;created:string|null;daysLate:number};
 type Report={rows:Row[];total:number;overdue:number;recipient:string|null;revision:string};
 type Output={base64?:string;name?:string;cancelled?:boolean};
 const currency=new Intl.NumberFormat("pl-PL",{style:"currency",currency:"PLN"});
@@ -59,13 +59,13 @@ export default function Statements(){
   const disabled=!first||busy||output;
   return <section style={{overflow:"auto",padding:16,flex:1,minHeight:0}}>
     <Space orientation="vertical" size="middle" style={{width:"100%"}}>
-      <Typography.Text type="secondary">Otwarte faktury sprzedaży w PLN ze wszystkich magazynów. Kwoty uwzględniają rozliczone wpłaty.</Typography.Text>
+      <Typography.Text type="secondary">Nierozliczone należności w PLN, w tym wpisy ręczne i częściowo opłacone faktury. Kwoty uwzględniają rozliczone wpłaty.</Typography.Text>
       <Space wrap>
-        <Input allowClear maxLength={100} style={{width:285}} placeholder="Nazwa, symbol, adres lub numer FS" value={query} disabled={output}
+        <Input allowClear maxLength={100} style={{width:285}} placeholder="Nazwa, symbol, adres lub dokument" value={query} disabled={output}
           onChange={e=>{setQuery(e.target.value);setPayer(undefined);setPayers([]);setReport(undefined)}}/>
         <Checkbox checked={onlyOpen} disabled={output} onChange={e=>{
           setOnlyOpen(e.target.checked);setPayer(undefined);setPayers([]);setReport(undefined);
-        }}>Tylko z otwartymi fakturami</Checkbox>
+        }}>Tylko z otwartymi należnościami</Checkbox>
         <Select<number> style={{width:340}} placeholder="Wybierz płatnika" allowClear value={payer} loading={busy} disabled={output}
           options={payers.map(p=>({value:p.id,label:p.name+" · "+(p.symbol||("ID "+p.id))}))}
           onChange={id=>{setPayer(id);setReport(undefined)}}/>
@@ -88,8 +88,10 @@ export default function Statements(){
         </Space>
         <Table<Row> rowKey="id" size="small" dataSource={report.rows} pagination={{pageSize:25,showSizeChanger:false}}
           columns={[
+            {title:"Data powstania",dataIndex:"created"},
             {title:"Dokument",dataIndex:"number"},
             {title:"Termin płatności",render:(_,r)=><Typography.Text type={r.late?"warning":undefined}>{r.due||"—"}{r.late?" · po terminie":""}</Typography.Text>},
+            {title:"Dni spóźnienia",align:"right",render:(_,r)=>r.due?r.daysLate:"—"},
             {title:"Pierwotnie",align:"right",dataIndex:"original",render:money},
             {title:"Pozostało",align:"right",dataIndex:"remaining",render:money}
           ]}/>
