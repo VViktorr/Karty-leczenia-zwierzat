@@ -100,7 +100,7 @@ internal sealed class CardArchiveService(ConnectionSettingsStore connectionStore
         string id = Guid.NewGuid().ToString("N");
         string client = string.Join(", ", source.Payer.Split('\n',
             StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries));
-        if (!confirmDuplicate)
+        if (!confirmDuplicate && !string.IsNullOrWhiteSpace(source.Number))
         {
             using var duplicate = Cmd(db, tx, """
                 SELECT TOP (1) id FROM dbo.treatment_cards WITH (UPDLOCK,HOLDLOCK)

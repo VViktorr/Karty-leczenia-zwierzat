@@ -94,7 +94,7 @@ internal sealed class ReactWindow : Form
         bool isTreatmentWindow = treatmentDocument is not null;
         if (treatmentDocument is not null)
         {
-            base.Text = $"Karta leczenia — {treatmentDocument.Number}";
+            base.Text = treatmentDocument.Number.Length == 0 ? "Karta leczenia bez dokumentu" : $"Karta leczenia — {treatmentDocument.Number}";
             StartPosition = FormStartPosition.CenterParent;
         }
         ReactWindowPlacement.Restore(this, isTreatmentWindow);
@@ -1386,6 +1386,34 @@ internal sealed class ReactWindow : Form
                 result.Truncated, result.Cached, result.LoadedAt, result.CheckedAt, result.Warning
             };
         }
+        if (action == "newStandaloneCard")
+        {
+            if (treatmentDocument is not null)
+                throw new InvalidOperationException("Utwórz kartę z poziomu archiwum.");
+            string owner = ReadTextField(root, "owner", 1000);
+            if (owner.Length == 0) throw new ArgumentException("Podaj właściciela i adres.");
+            if (!root.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array ||
+                items.GetArrayLength() is < 1 or > 500)
+                throw new ArgumentException("Dodaj od 1 do 500 pozycji.");
+            var lines = new List<TreatmentRow>();
+            foreach (var item in items.EnumerateArray())
+            {
+                string product = ReadTextField(item, "product", 512);
+                string quantity = ReadTextField(item, "quantity", 80);
+                if (product.Length == 0 || quantity.Length == 0)
+                    throw new ArgumentException("Uzupełnij nazwę i ilość każdego leku.");
+                lines.Add(new TreatmentRow(new()
+                {
+                    ["Drukuj"] = bool.TrueString, ["Sekcja (II lub III)"] = "II",
+                    ["Produkt"] = product, ["Symbol Subiekta"] = ReadTextField(item, "symbol", 128),
+                    ["Ilość wydana"] = quantity, ["Seria"] = ReadTextField(item, "batch", 128)
+                }));
+            }
+            string scope = options.Server.ToUpperInvariant() + "|" + options.Database.ToUpperInvariant();
+            OpenTreatmentWindow(new DocumentData("", owner, "", lines, scope),
+                "manual-" + Guid.NewGuid().ToString("N")[..20], "");
+            return new { opened = true };
+        }
         if (action == "readDocument")
         {
             int id = Int(root, "documentId") ?? throw new ArgumentException("Brak numeru dokumentu.");
@@ -1408,20 +1436,7 @@ internal sealed class ReactWindow : Form
             token.ThrowIfCancellationRequested();
             if (openWindow)
             {
-                var window = new ReactWindow(document, key, web.CoreWebView2.Environment,
-                    ReadTextField(root, "shortPayer", 512));
-                treatmentWindows.Add(key, window);
-                window.FormClosed += (_, _) => treatmentWindows.Remove(key);
-                try
-                {
-                    window.Show(this);
-                }
-                catch
-                {
-                    treatmentWindows.Remove(key);
-                    window.Dispose();
-                    throw;
-                }
+                OpenTreatmentWindow(document, key, ReadTextField(root, "shortPayer", 512));
                 return new { opened = true };
             }
 
@@ -1828,6 +1843,20 @@ internal sealed class ReactWindow : Form
             }
         }
         throw new InvalidOperationException("Nieznana operacja interfejsu: " + action);
+    }
+
+    private void OpenTreatmentWindow(DocumentData document, string key, string shortPayer)
+    {
+        var window = new ReactWindow(document, key, web.CoreWebView2.Environment, shortPayer);
+        treatmentWindows.Add(key, window);
+        window.FormClosed += (_, _) => treatmentWindows.Remove(key);
+        try { window.Show(this); }
+        catch
+        {
+            treatmentWindows.Remove(key);
+            window.Dispose();
+            throw;
+        }
     }
 
     private static object DescribeDraft(string key, DocumentData document, string shortPayer = "")

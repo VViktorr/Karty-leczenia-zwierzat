@@ -1318,7 +1318,7 @@ function Treatment({draft, compact, active, toolbar, wizard: wizardEnabled, shor
     <div className="treatment-controls">
     {(!treatmentWindow||!wizard||step===4)&&<div className="page-heading treatment-heading">
     {!treatmentWindow&&<div>
-      <Typography.Title level={3}>Karta leczenia — {draft.number}</Typography.Title>
+      <Typography.Title level={3}>Karta leczenia — {draft.number||"bez dokumentu"}</Typography.Title>
       <Typography.Text type="secondary">{draft.payer.split("\n")[0]}</Typography.Text>
     </div>}<Space>
       {!treatmentWindow&&<Button onClick={onDocuments}>Dokumenty</Button>}
@@ -2010,6 +2010,74 @@ function Expiry() {
   </>;
 }
 
+function StandaloneCardButton(){
+  const blank=()=>({product:"",symbol:"",quantity:"",batch:"",manual:false});
+  const [open,setOpen]=useState(false);
+  const [owner,setOwner]=useState("");
+  const [items,setItems]=useState([blank()]);
+  const [products,setProducts]=useState<{symbol:string;name:string}[]>([]);
+  const [loading,setLoading]=useState(false);
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  const [warning,setWarning]=useState("");
+  const options=useMemo(()=>products.map(p=>({value:p.symbol,label:p.name+" · "+p.symbol})),[products]);
+  function change(index:number,patch:Partial<ReturnType<typeof blank>>){
+    setItems(rows=>rows.map((row,i)=>i===index?{...row,...patch}:row));
+  }
+  async function start(){
+    setOpen(true);setLoading(true);setError("");setWarning("");setProducts([]);
+    try{
+      const data=await invoke<{items:typeof products}>("treatmentReferences",{});
+      setProducts(data.items);
+      if(!data.items.length)setWarning("Katalog jest pusty. Wpisz nazwy leków ręcznie.");
+    }catch{
+      setWarning("Nie udało się odczytać katalogu. Wpisz nazwy leków ręcznie.");
+    }finally{setLoading(false);}
+  }
+  async function submit(){
+    if(busy)return;
+    setBusy(true);setError("");
+    try{
+      await invoke("newStandaloneCard",{owner,items});
+      setOpen(false);setOwner("");setItems([blank()]);
+    }catch(e){setError(e instanceof Error?e.message:String(e));}
+    finally{setBusy(false);}
+  }
+  return <>
+    <Button type="primary" loading={loading} onClick={()=>void start()}>Nowa karta bez dokumentu</Button>
+    <Modal open={open} className="kl-dialog-standalone-card" width={860}
+      title="Nowa karta bez dokumentu Subiekta GT" okText="Przejdź do kreatora" cancelText="Anuluj"
+      confirmLoading={busy} onCancel={()=>{if(!busy){setOpen(false);setOwner("");setItems([blank()]);}}} onOk={()=>void submit()}
+      okButtonProps={{disabled:loading||!owner.trim()||items.some(r=>!r.product.trim()||!r.quantity.trim())}}>
+      <label>Właściciel i adres
+        <Input.TextArea rows={3} maxLength={1000} value={owner} onChange={e=>setOwner(e.target.value)}/>
+      </label>
+      <Typography.Paragraph>Dodaj leki. Dla każdej serii dodaj osobną pozycję.</Typography.Paragraph>
+      {warning&&<Alert type="warning" title={warning}/>}
+      <div style={{maxHeight:"42vh",overflowY:"auto"}}>
+        {items.map((row,i)=><div key={i} style={{display:"grid",gridTemplateColumns:"minmax(180px,1fr) 150px 140px auto",gap:8,marginBottom:12}}>
+          <div>
+            {row.manual||warning?<Input placeholder="Nazwa leku" maxLength={512} value={row.product}
+              onChange={e=>change(i,{product:e.target.value,symbol:""})}/>:
+              <Select showSearch loading={loading} style={{width:"100%"}} placeholder="Nazwa lub symbol leku"
+                optionFilterProp="label" options={options} value={row.symbol||undefined}
+                onChange={symbol=>change(i,{symbol,product:products.find(p=>p.symbol===symbol)?.name??""})}/>}
+            {!warning&&<Checkbox checked={row.manual} onChange={e=>change(i,{manual:e.target.checked,product:"",symbol:""})}>
+              Wpisz ręcznie</Checkbox>}
+          </div>
+          <Input style={{alignSelf:"start"}} placeholder="Ilość z jednostką" maxLength={80} value={row.quantity}
+            onChange={e=>change(i,{quantity:e.target.value})}/>
+          <Input style={{alignSelf:"start"}} placeholder="Seria" maxLength={128} value={row.batch}
+            onChange={e=>change(i,{batch:e.target.value})}/>
+          <Button danger disabled={items.length===1} onClick={()=>setItems(items.filter((_,j)=>i!==j))}>Usuń</Button>
+        </div>)}
+      </div>
+      <Button disabled={items.length>=500} onClick={()=>setItems([...items,blank()])}>Dodaj lek</Button>
+      <ErrorNotice error={error}/>
+    </Modal>
+  </>;
+}
+
 function SavedCards({initialCardId,initialEdit,onInitialCardOpened}:{
   initialCardId:string|null;initialEdit:boolean;onInitialCardOpened:()=>void;
 }) {
@@ -2241,7 +2309,7 @@ function SavedCards({initialCardId,initialEdit,onInitialCardOpened}:{
           {title:"Kontrahent",dataIndex:"client",ellipsis:{showTitle:false},
             sorter:(a,b)=>(a.shortClient||a.client).localeCompare(b.shortClient||b.client,"pl"),
             render:(client:string,row)=><TableTextPreview text={client}>{row.shortClient||client}</TableTextPreview>},
-          {title:"Dokument",dataIndex:"document",width:175,
+          {title:"Dokument",dataIndex:"document",width:175,render:(value:string)=>value||"Bez dokumentu",
             sorter:(a,b)=>a.document.localeCompare(b.document,"pl",{numeric:true})},
           {key:"actions",title:"Czynności",width:650,render:(_,row)=><Space wrap>
             <Button size="small" onClick={()=>{void open(row);}}>Otwórz</Button>
@@ -2266,6 +2334,7 @@ function SavedCards({initialCardId,initialEdit,onInitialCardOpened}:{
     <div className="page-heading list-heading-actions">
       <Space><Segmented value={trash?"trash":"active"} onChange={v=>setTrash(v==="trash")}
         options={[{label:"Archiwum",value:"active"},{label:"Kosz",value:"trash"}]}/>
+      {!trash&&<StandaloneCardButton/>}
       <Button onClick={remote.reload}>Odśwież</Button></Space></div>
     <Card className="fill-list-card">
       <Space wrap align="end" style={{marginBottom:12}}>
@@ -3202,7 +3271,7 @@ export default function App() {
       <div className="workspace">
         <header className={"topbar"+(section==="catalogue"||section==="prices"?" catalogue-topbar":"")}>
           <div className={"topbar-title"+(treatmentWindow?" treatment-topbar-title":"")}>
-            <strong>{treatmentWindow&&draft?`Karta leczenia do ${draft.number}`:sections.find(x=>x.id===section)?.name}</strong>
+            <strong>{treatmentWindow&&draft?(draft.number?`Karta leczenia do ${draft.number}`:"Karta leczenia bez dokumentu"):sections.find(x=>x.id===section)?.name}</strong>
             {treatmentWindow&&draft?.shortPayer&&<span title={draft.shortPayer}>{draft.shortPayer}</span>}
             {section==="prices"&&<span className="topbar-note">Ceny i stany z Subiekta, karencje z katalogu KartyLeczenia SQL.</span>}
             {section==="catalogue"&&<span className="topbar-note">Dane wariantów i dokumenty urzędowe z bazy KartyLeczenia SQL.</span>}
