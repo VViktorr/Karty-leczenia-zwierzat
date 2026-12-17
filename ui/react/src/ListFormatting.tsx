@@ -44,20 +44,24 @@ export function useListFormatting(listId: string) {
     return columns.map(column => {
       if ("children" in column) return column;
       const key = identity(column);
-      const styles = (area: Area) => toStyle({...formats[wholeList]?.[area], ...formats[key]?.[area]});
+      // Formatting is fixed for the column until the operator changes it.
+      // Avoid merging and validating styles separately for every visible cell.
+      const headerStyle = defined(toStyle({...formats[wholeList]?.header, ...formats[key]?.header}));
+      const bodyStyle = defined(toStyle({...formats[wholeList]?.body, ...formats[key]?.body}));
+      const hasHeader=Object.keys(headerStyle).length>0;
+      const hasBody=Object.keys(bodyStyle).length>0;
+      if(!hasHeader&&!hasBody)return column;
       return {
         ...column,
-        onHeaderCell: header => {
+        onHeaderCell: hasHeader ? header => {
           const props = column.onHeaderCell?.(header) ?? {};
-          return {...props, style: {...props.style, ...defined(styles("header"))}};
-        },
-        onCell: (row, index) => {
+          return {...props, style: {...props.style, ...headerStyle}};
+        } : column.onHeaderCell,
+        onCell: hasBody ? (row, index) => {
           const props = column.onCell?.(row, index) ?? {};
-          const style = defined(styles("body"));
-          return {...props, style: {...props.style, ...style},
-            className: Object.keys(style).length
-              ? [props.className, "kl-formatted-cell"].filter(Boolean).join(" ") : props.className};
-        }
+          return {...props, style: {...props.style, ...bodyStyle},
+            className: [props.className, "kl-formatted-cell"].filter(Boolean).join(" ")};
+        } : column.onCell
       };
     });
   }

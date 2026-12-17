@@ -4,7 +4,7 @@ import {AllCommunityModule, ModuleRegistry, themeQuartz} from "ag-grid-community
 import type {ColDef, GridApi} from "ag-grid-community";
 import {Empty, Pagination, Spin, theme} from "antd";
 import type {TableProps} from "antd";
-import {useEffect, useMemo, useRef, useState} from "react";
+import {useCallback, useEffect, useMemo, useRef, useState} from "react";
 import type {CSSProperties, ReactNode} from "react";
 import {useComponents} from "./componentSettings";
 
@@ -114,8 +114,18 @@ export default function DataGrid<T extends object>({columns, dataSource, paginat
     accentColor: token.colorPrimary,
     fontFamily: token.fontFamily,
     fontSize: token.fontSize,
-  }), [token]);
+  }), [token.colorBgContainer,token.colorText,token.colorFillAlter,token.colorBorderSecondary,
+    token.colorPrimary,token.fontFamily,token.fontSize]);
   const rows = useMemo(() => [...(dataSource ?? [])], [dataSource]);
+  // Row IDs must be computed in linear time even for function-based keys.
+  const indexRowKeys=typeof rowKey==="function";
+  const rowIndices = useMemo(()=>indexRowKeys
+    ? new Map(rows.map((row,index)=>[row,index] as const)) : null,[rows,indexRowKeys]);
+  const getRowId=useCallback(({data}:{data:T})=>String(typeof rowKey==="function"
+    ? rowKey(data,rowIndices?.get(data)) : (data as Record<string,unknown>)[String(rowKey??"key")]),
+    [rowKey,rowIndices]);
+  const defaults=useMemo(()=>({minWidth:60,maxWidth:1000,resizable:preferences.resizableColumns}),
+    [preferences.resizableColumns]);
   const pages = pagination === false ? undefined : pagination;
   const [localPage, setLocalPage] = useState(1);
   const pageSize = pages?.pageSize ?? 25;
@@ -192,7 +202,7 @@ export default function DataGrid<T extends object>({columns, dataSource, paginat
   return <>
     <div ref={viewport} className="kl-ag-grid" style={{height: scroll?.y ?? 360}}>
       <AgGridReact<T> localeText={gridLocalePl} theme={gridTheme} columnDefs={columnDefs} rowData={rows}
-        defaultColDef={{minWidth:60, maxWidth:1000,resizable:preferences.resizableColumns}}
+        defaultColDef={defaults}
         rowBuffer={preferences.rowBuffer}
         headerHeight={preferences.headerHeight}
         animateRows={preferences.animateRows}
@@ -201,8 +211,7 @@ export default function DataGrid<T extends object>({columns, dataSource, paginat
         loadingOverlayComponent={() => <Spin aria-label="Ładowanie danych"/>}
         noRowsOverlayComponent={() => locale?.emptyText ?? <Empty description="Brak danych"/>}
         pagination={!!pages} paginationPageSize={pageSize} paginationPageSizeSelector={false} suppressPaginationPanel
-        getRowId={({data}) => String(typeof rowKey === "function" ? rowKey(data, rows.indexOf(data)) :
-          (data as Record<string, unknown>)[String(rowKey ?? "key")])}
+        getRowId={getRowId}
         onGridReady={event => setApi(event.api)}
         rowClass={typeof rowClassName === "string" ? rowClassName : undefined}
         rowClassRules={rowClassRules}

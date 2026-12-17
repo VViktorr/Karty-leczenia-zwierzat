@@ -44,7 +44,7 @@ function restoreWidths():Record<string,number>{
   }catch{/* Use default table widths. */}
   return {};
 }
-export function useExpiryTableLayout<T extends object>(columns:ColumnsType<T>){
+export function useExpiryTableLayout<T extends object>(columns:ColumnsType<T>,active=true){
   const rememberColumns=useComponents().table.rememberColumns;
   const [visible,setVisible]=useState<string[]>(()=>rememberColumns?restoreKeys("visible"):[...keys]);
   const [order,setOrder]=useState<string[]>(()=>rememberColumns?restoreOrder():[...keys]);
@@ -61,6 +61,7 @@ export function useExpiryTableLayout<T extends object>(columns:ColumnsType<T>){
   },[visible,order,widths,rememberColumns]);
 
   useEffect(()=>{
+    if(!active)return;
     const key=(event:KeyboardEvent)=>{
       if(event.ctrlKey&&event.shiftKey&&event.code==="KeyL"){
         event.preventDefault();setOpen(value=>!value);
@@ -68,7 +69,7 @@ export function useExpiryTableLayout<T extends object>(columns:ColumnsType<T>){
     };
     window.addEventListener("keydown",key);
     return()=>window.removeEventListener("keydown",key);
-  },[]);
+  },[active]);
 
   function move(key:string,delta:-1|1){
     setOrder(old=>{

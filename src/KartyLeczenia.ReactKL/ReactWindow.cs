@@ -35,6 +35,12 @@ internal sealed class ReactWindow : Form
     // A single catalogue SELECT per minute is shared by all price levels.
     private readonly TimedSqlCache<PriceCatalogueSnapshot> priceCatalogueLists =
         new(TimeSpan.FromMinutes(1));
+    private readonly TimedSqlCache<List<CatalogueReference>> treatmentReferenceLists =
+        new(TimeSpan.FromSeconds(30), 4);
+    private readonly TimedSqlCache<List<CatalogueListing>> catalogueSearchLists =
+        new(TimeSpan.FromSeconds(15), 24);
+    private readonly TimedSqlCache<Dictionary<string, string>> archivedShortNames =
+        new(TimeSpan.FromMinutes(1), 12);
     private readonly PriceCatalogueService priceCatalogueService;
     private readonly CardArchiveService cards;
     private readonly SavedCardRevisionService savedCardEditor;
@@ -398,8 +404,17 @@ internal sealed class ReactWindow : Form
                     ? TimeSpan.FromMinutes(7) : action == "purgeTrashedCard"
                         ? TimeSpan.FromMinutes(3) : TimeSpan.FromSeconds(45));
             active[requestId] = cancel;
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
             object result = await HandleRequest(action, root, cancel.Token);
-            if (!cancel.IsCancellationRequested) Send(requestId, result);
+            if (!cancel.IsCancellationRequested)
+            {
+                Send(requestId, result);
+                if (elapsed.ElapsedMilliseconds >= 750 && action is
+                    ("savedCards" or "savedCard" or "savedCardShortNames" or "searchDocuments" or
+                     "readDocument" or "prices" or "expiries" or "searchCatalogue" or
+                     "standaloneBatches" or "standaloneUnit" or "treatmentReferences" or "treatmentSuggestions"))
+                    CrashLog.Write($"ReactKL.Performance action={action} elapsedMs={elapsed.ElapsedMilliseconds}");
+            }
         }
         catch (Exception) when (cancel?.IsCancellationRequested == true)
         {
@@ -528,7 +543,10 @@ internal sealed class ReactWindow : Form
         if (action == "searchCatalogue")
         {
             string search = ReadTextField(root, "query", 120);
-            return await Task.Run(() => catalogue.Search(search), token);
+            var result = await catalogueSearchLists.ReadAsync(
+                ArchiveCacheKey("catalogue-search|" + search), Flag(root, "refresh"),
+                ct => catalogue.SearchAsync(search, ct), token);
+            return result.Value;
         }
         if (action == "readCatalogueProduct")
         {
@@ -629,6 +647,8 @@ internal sealed class ReactWindow : Form
             await tx.CommitAsync(token);
             priceCatalogueLists.Clear();
             priceLists.Clear();
+            treatmentReferenceLists.Clear();
+            catalogueSearchLists.Clear();
             return new { deleted = matches.Count };
         }
         if (action == "deleteCatalogueVariant")
@@ -663,6 +683,8 @@ internal sealed class ReactWindow : Form
             await tx.CommitAsync(token);
             priceCatalogueLists.Clear();
             priceLists.Clear();
+            treatmentReferenceLists.Clear();
+            catalogueSearchLists.Clear();
             return new { deleted = true };
         }
         if (action == "saveCatalogueProduct")
@@ -681,6 +703,8 @@ internal sealed class ReactWindow : Form
             await Task.Run(() => catalogue.Save(product, pdfs), token);
             priceCatalogueLists.Clear();
             priceLists.Clear();
+            treatmentReferenceLists.Clear();
+            catalogueSearchLists.Clear();
             foreach (var key in pdfs.Keys) pendingCataloguePdfs.Remove(key);
             return new { saved = true };
         }
@@ -833,6 +857,7 @@ internal sealed class ReactWindow : Form
                 var progress = new Progress<SqlBackupProgress>(value => SendProgress(request,value));
                 var result = await Task.Run(() => SqlRestoreService.Run(adminOptions, restorePath, progress));
                 selectedRestoreFile = null;
+                ClearArchiveListCaches();
                 return new { cancelled = false, result.Database,result.SourcePath,
                     result.SafetyBackupPath,result.Message };
             }
@@ -996,7 +1021,10 @@ internal sealed class ReactWindow : Form
             var setting = ArchiveConnectionFrom(root);
             await TestArchiveConnectionAsync(setting, token);
             if (action == "saveArchiveSettings")
+            {
                 archive.Save(setting, Flag(root, "rememberPassword"));
+                ClearArchiveListCaches();
+            }
             return new
             {
                 saved = action == "saveArchiveSettings",
@@ -1060,6 +1088,7 @@ internal sealed class ReactWindow : Form
             priceLevelLists.Clear();
             priceCatalogueLists.Clear();
             catalogueSubiektLists.Clear();
+            archivedShortNames.Clear();
             return new { saved = true,
                 message = "Sprawdzono i zapisano połączenie Subiekta na tym stanowisku." };
         }
@@ -1239,7 +1268,10 @@ internal sealed class ReactWindow : Form
         }
         if (action == "savedCards")
             return await ReadSavedCards(token, Flag(root, "trash"),
-                ReadTextField(root, "query", 120), ReadTextField(root, "date", 12));
+                ReadTextField(root, "query", 120), ReadTextField(root, "date", 12),
+                Flag(root, "deferShortNames"));
+        if (action == "savedCardShortNames")
+            return await ReadArchivedShortNames(root, token);
         if (action == "savedCard")
             return await ReadSavedCard(token, ReadTextField(root, "id", 40), Flag(root, "trash"));
         if (action == "updateSavedCard")
@@ -1501,9 +1533,8 @@ internal sealed class ReactWindow : Form
             if (draft.Rows.Count > 500)
                 throw new InvalidOperationException(
                     "Dokument ma zbyt wiele pozycji do zbiorczych propozycji.");
-            var catalogueTask = Task.Run(() =>
-                catalogue.VariantsForSymbols(draft.Rows.Select(row =>
-                    TreatmentAutofillPlanner.CatalogueSymbol(row))), token);
+            var catalogueTask = catalogue.VariantsForSymbolsAsync(draft.Rows.Select(row =>
+                TreatmentAutofillPlanner.CatalogueSymbol(row)), token);
             string speciesGroup = ReadTextField(root, "speciesGroup", 10);
             if (!TreatmentSpeciesGroup.Values.Contains(speciesGroup))
                 speciesGroup = "all";
@@ -1526,6 +1557,7 @@ internal sealed class ReactWindow : Form
             }
             var preferenceTask = Flag(root, "useRemembered") ? ReadPreferences() : Task.FromResult<SavedTreatmentChoice[]>([]);
             var (variants, nonMedicines) = await catalogueTask;
+            token.ThrowIfCancellationRequested();
             var preferences = (await preferenceTask).ToDictionary(
                 item => TreatmentChoiceService.NormalizeSymbol(item.Symbol), StringComparer.Ordinal);
             var proposals = draft.Rows.Select((row, index) =>
@@ -1682,7 +1714,11 @@ internal sealed class ReactWindow : Form
             return new { updated = inputs.Length };
         }
         if (action == "treatmentReferences")
-            return new { items = await Task.Run(catalogue.ReferenceProducts, token) };
+        {
+            var result = await treatmentReferenceLists.ReadAsync(ArchiveCacheKey("treatment-references"),
+                Flag(root, "refresh"), ct => catalogue.ReferenceProductsAsync(ct), token);
+            return new { items = result.Value };
+        }
         if (action == "setTreatmentReference")
         {
             string id = ReadTextField(root, "draftId", 30);
@@ -1696,7 +1732,7 @@ internal sealed class ReactWindow : Form
             var reference = symbol.Length > 0 ? await Task.Run(() => catalogue.Read(symbol), token) : null;
             var original = row.Get("Symbol Subiekta").Trim();
             string effective = reference?.Symbol ?? original;
-            var (variants, _) = await Task.Run(() => catalogue.VariantsForSymbols([effective]), token);
+            var (variants, _) = await catalogue.VariantsForSymbolsAsync([effective], token);
             variants.TryGetValue(effective, out var entries);
             row.Set("Symbol zamiennika produktu", reference?.Symbol ?? "");
             row.Set("Zamiennik produktu", reference?.Name ?? "");
@@ -1986,7 +2022,7 @@ internal sealed class ReactWindow : Form
     }
 
     private async Task<object> ReadSavedCards(CancellationToken token,
-        bool trash, string query, string date)
+        bool trash, string query, string date, bool deferShortNames)
     {
         DateTime? day = null;
         if (!string.IsNullOrWhiteSpace(date))
@@ -2044,51 +2080,110 @@ internal sealed class ReactWindow : Form
             }
         }
 
-        var shortNames = new Dictionary<(string Scope, string Document, int? PayerId), string>();
         var source = cards.Count == 0 ? null : subiekt.Load().Options;
-        if (source is not null)
-        {
-            string scope = source.Server.ToUpperInvariant() + "|" + source.Database.ToUpperInvariant();
-            var keys = cards.Where(card => card.Scope == scope && card.PayerId is > 0 &&
-                card.Document.Length is > 0 and <= 256)
-                .Select(card => (card.Document, card.PayerId)).Distinct().ToArray();
-            if (keys.Length > 0)
-            {
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-                timeout.CancelAfter(TimeSpan.FromSeconds(3));
-                try
-                {
-                    await using var subiektDb = new SqlConnection(source.BuildConnectionString());
-                    await subiektDb.OpenAsync(timeout.Token);
-                    var values = keys.Select((_, index) => $"(@doc{index}, @payer{index})");
-                    using var names = new SqlCommand($"""
-                        SELECT k.document, k.payer, MIN(LTRIM(RTRIM(a.adrh_Nazwa)))
-                        FROM (VALUES {string.Join(",", values)}) k(document, payer)
-                        JOIN dbo.dok__Dokument d ON d.dok_NrPelny=k.document AND d.dok_PlatnikId=k.payer
-                        JOIN dbo.adr_Historia a ON a.adrh_Id=d.dok_PlatnikAdreshId
-                        WHERE NULLIF(LTRIM(RTRIM(a.adrh_Nazwa)), N'') IS NOT NULL
-                        GROUP BY k.document, k.payer
-                        HAVING COUNT(DISTINCT LTRIM(RTRIM(a.adrh_Nazwa))) = 1;
-                        """, subiektDb);
-                    for (int index = 0; index < keys.Length; index++)
-                    {
-                        names.Parameters.Add("@doc" + index, System.Data.SqlDbType.NVarChar, 256).Value = keys[index].Document;
-                        names.Parameters.Add("@payer" + index, System.Data.SqlDbType.Int).Value = keys[index].PayerId!.Value;
-                    }
-                    await using var namesReader = await names.ExecuteReaderAsync(timeout.Token);
-                    while (await namesReader.ReadAsync(timeout.Token))
-                        shortNames[(scope, namesReader.GetString(0), namesReader.GetInt32(1))] = namesReader.GetString(2);
-                }
-                catch (Exception ex) when (ex is SqlException or InvalidOperationException ||
-                    ex is OperationCanceledException && !token.IsCancellationRequested)
-                {
-                    CrashLog.Write("ReactKL.SavedCards.ShortPayer", ex);
-                }
-            }
-        }
+        string? scope = source is null ? null : source.Server.ToUpperInvariant() + "|" + source.Database.ToUpperInvariant();
+        var entries = cards.Where(card => scope is not null && card.Scope == scope &&
+                card.PayerId is > 0 && card.Document.Length is > 0 and <= 256)
+            .Select(card => new ArchivedNameKey(card.Id, card.Document, card.PayerId!.Value)).ToArray();
+        if (deferShortNames)
+            return cards.Select(card => new { card.Id, card.Date, card.Client, card.Document, card.Number,
+                LookupScope = card.Scope == scope ? scope : null,
+                LookupPayerId = card.Scope == scope && card.Document.Length is > 0 and <= 256
+                    ? card.PayerId : null }).ToArray();
 
+        var names = source is null || entries.Length == 0
+            ? new Dictionary<string, string>()
+            : await LoadArchivedShortNames(source, entries, token);
         return cards.Select(card => new { card.Id, card.Date, card.Client, card.Document, card.Number,
-            ShortClient = shortNames.GetValueOrDefault((card.Scope, card.Document, card.PayerId)) }).ToArray();
+            ShortClient = names.GetValueOrDefault(card.Id) }).ToArray();
+    }
+
+    private void ClearArchiveListCaches()
+    {
+        priceCatalogueLists.Clear();
+        priceLists.Clear();
+        treatmentReferenceLists.Clear();
+        catalogueSearchLists.Clear();
+        archivedShortNames.Clear();
+    }
+
+    private string ArchiveCacheKey(string suffix)
+    {
+        var settings = archive.Load().Options ??
+            throw new InvalidOperationException("Najpierw ustaw połączenie z bazą KartyLeczenia.");
+        return DocumentListCache.Key(settings, DocumentSearchKinds.None, suffix, null, null);
+    }
+
+    private sealed record ArchivedNameKey(string Id, string Document, int PayerId);
+
+    private async Task<object> ReadArchivedShortNames(JsonElement root, CancellationToken token)
+    {
+        if (!root.TryGetProperty("entries", out var items) || items.ValueKind != JsonValueKind.Array ||
+            items.GetArrayLength() > 500)
+            throw new ArgumentException("Niepoprawna lista kontrahentów archiwum.");
+        var source = subiekt.Load().Options;
+        if (source is null) return new Dictionary<string, string>();
+        string scope = source.Server.ToUpperInvariant() + "|" + source.Database.ToUpperInvariant();
+        var keys = new List<ArchivedNameKey>();
+        foreach (var item in items.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object || ReadTextField(item, "scope", 512) != scope) continue;
+            string id = ReadTextField(item, "id", 40);
+            string document = ReadTextField(item, "document", 256);
+            int? payer = Int(item, "payerId");
+            if (Guid.TryParseExact(id, "N", out _) && document.Length > 0 && payer is > 0)
+                keys.Add(new ArchivedNameKey(id, document, payer.Value));
+        }
+        if (keys.Count == 0) return new Dictionary<string, string>();
+        string cacheKey = DocumentListCache.Key(source, DocumentSearchKinds.None,
+            "archive-short-names|" + JsonSerializer.Serialize(keys.OrderBy(key => key.Id)), null, null);
+        var snapshot = await archivedShortNames.ReadAsync(cacheKey, false,
+            ct => LoadArchivedShortNames(source, keys, ct), token);
+        return snapshot.Value;
+    }
+
+    private static async Task<Dictionary<string, string>> LoadArchivedShortNames(
+        ConnectionOptions source, IReadOnlyList<ArchivedNameKey> entries, CancellationToken token)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        var keys = entries.Select(entry => (entry.Document, entry.PayerId)).Distinct().ToArray();
+        if (keys.Length == 0) return result;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(3));
+        try
+        {
+            await using var db = new SqlConnection(source.BuildConnectionString());
+            await db.OpenAsync(timeout.Token);
+            var values = keys.Select((_, index) => $"(@doc{index}, @payer{index})");
+            using var names = new SqlCommand($"""
+                SELECT k.document, k.payer, MIN(LTRIM(RTRIM(a.adrh_Nazwa)))
+                FROM (VALUES {string.Join(",", values)}) k(document, payer)
+                JOIN dbo.dok__Dokument d ON d.dok_NrPelny=k.document AND d.dok_PlatnikId=k.payer
+                JOIN dbo.adr_Historia a ON a.adrh_Id=d.dok_PlatnikAdreshId
+                WHERE NULLIF(LTRIM(RTRIM(a.adrh_Nazwa)), N'') IS NOT NULL
+                GROUP BY k.document, k.payer
+                HAVING COUNT(DISTINCT LTRIM(RTRIM(a.adrh_Nazwa))) = 1;
+                """, db);
+            for (int index = 0; index < keys.Length; index++)
+            {
+                names.Parameters.Add("@doc" + index, System.Data.SqlDbType.NVarChar, 256).Value = keys[index].Document;
+                names.Parameters.Add("@payer" + index, System.Data.SqlDbType.Int).Value = keys[index].PayerId;
+            }
+            var byDocument = new Dictionary<(string, int), string>();
+            await using var reader = await names.ExecuteReaderAsync(timeout.Token);
+            while (await reader.ReadAsync(timeout.Token))
+                byDocument[(reader.GetString(0), reader.GetInt32(1))] = reader.GetString(2);
+            foreach (var entry in entries)
+                if (byDocument.TryGetValue((entry.Document, entry.PayerId), out string? name))
+                    result[entry.Id] = name;
+        }
+        catch (Exception ex) when (ex is SqlException or InvalidOperationException ||
+            ex is OperationCanceledException && !token.IsCancellationRequested)
+        {
+            CrashLog.Write("ReactKL.SavedCards.ShortPayer", ex);
+        }
+        token.ThrowIfCancellationRequested();
+        return result;
     }
 
     private async Task<object> ReadSavedCard(CancellationToken token, string id, bool trash)

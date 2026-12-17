@@ -220,7 +220,7 @@ export function SubiektDatabaseSettings({onSaved}: {onSaved: () => void}){
   </Card>;
 }
 
-export function ProgramDatabaseSettings({administrator = false}: {administrator?: boolean}){
+export function ProgramDatabaseSettings({administrator = false,onSaved}: {administrator?: boolean;onSaved?:()=>void}){
   const [form]=Form.useForm<BaseSqlSettings>();
   const [busy,setBusy]=useState<BusyAction>("load");
   const [error,setError]=useState("");
@@ -253,6 +253,7 @@ export function ProgramDatabaseSettings({administrator = false}: {administrator?
         ...(values??form.getFieldsValue(true))
       });
       if (save && administrator) form.setFieldValue("password","");
+      if (save && !administrator) onSaved?.();
       setVerified(true);setNotice(result.message);
     }catch(e){setError(e instanceof Error?e.message:String(e));}
     finally{setBusy(null);}

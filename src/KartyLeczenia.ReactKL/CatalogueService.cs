@@ -54,40 +54,80 @@ internal sealed class CatalogueService(ConnectionSettingsStore archiveSettings)
         return (int)probe.ExecuteScalar()! == 1;
     }
 
-    internal List<CatalogueListing> Search(string query)
+    private async Task<SqlConnection> OpenAsync(CancellationToken token)
     {
-        using var db = Open();
-        CheckImported(db);
+        var options = archiveSettings.Load().Options ??
+            throw new InvalidOperationException("Najpierw ustaw połączenie z bazą KartyLeczenia w Ustawieniach.");
+        var db = new SqlConnection(new SqlConnectionStringBuilder(
+            options.BuildConnectionString("KartyLeczenia"))
+        { ApplicationIntent = ApplicationIntent.ReadWrite }.ConnectionString);
+        try
+        {
+            await db.OpenAsync(token).ConfigureAwait(false);
+            return db;
+        }
+        catch
+        {
+            await db.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private static async Task CheckImportedAsync(SqlConnection db, CancellationToken token)
+    {
         using var command = Command(db, """
-            SELECT TOP (200) p.symbol, p.name, COALESCE(p.status,N''), COUNT(v.id)
-            FROM dbo.catalog_products p
-            LEFT JOIN dbo.catalog_variants v ON v.symbol = p.symbol
-            WHERE COALESCE(p.decision, N'') <> N'NOT_MEDICINE'
-              AND (@query=N'' OR CHARINDEX(@query,p.name)>0 OR CHARINDEX(@query,p.symbol)>0)
-            GROUP BY p.symbol,p.name,p.status
+            IF OBJECT_ID(N'dbo.catalog_import', N'U') IS NULL
+                THROW 50003, N'Brak katalogu w bazie SQL.', 1;
+            EXEC(N'IF NOT EXISTS (SELECT 1 FROM dbo.catalog_import WHERE id=1)
+                THROW 50003, N''Brak zaimportowanego katalogu SQL.'', 1;');
+            """);
+        await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+    }
+
+    internal List<CatalogueListing> Search(string query) =>
+        Task.Run(() => SearchAsync(query, CancellationToken.None)).GetAwaiter().GetResult();
+
+    internal async Task<List<CatalogueListing>> SearchAsync(string query, CancellationToken token)
+    {
+        await using var db = await OpenAsync(token).ConfigureAwait(false);
+        await CheckImportedAsync(db, token).ConfigureAwait(false);
+        using var command = Command(db, """
+            WITH Matches AS (
+                SELECT TOP (200) p.symbol, p.name, p.status
+                FROM dbo.catalog_products p
+                WHERE COALESCE(p.decision, N'') <> N'NOT_MEDICINE'
+                  AND (@query=N'' OR CHARINDEX(@query,p.name)>0 OR CHARINDEX(@query,p.symbol)>0)
+                ORDER BY p.name,p.symbol
+            )
+            SELECT p.symbol, p.name, COALESCE(p.status,N''),
+                (SELECT COUNT(v.id) FROM dbo.catalog_variants v WHERE v.symbol=p.symbol)
+            FROM Matches p
             ORDER BY p.name,p.symbol;
             """);
         command.Parameters.Add("@query", SqlDbType.NVarChar, 120).Value = query.Trim();
         var result = new List<CatalogueListing>();
-        using var reader = command.ExecuteReader();
-        while (reader.Read())
+        await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+        while (await reader.ReadAsync(token).ConfigureAwait(false))
             result.Add(new(reader.GetString(0), reader.GetString(1),
                 reader.GetString(2), reader.GetInt32(3)));
         return result;
     }
 
-    internal List<CatalogueReference> ReferenceProducts()
+    internal List<CatalogueReference> ReferenceProducts() =>
+        Task.Run(() => ReferenceProductsAsync(CancellationToken.None)).GetAwaiter().GetResult();
+
+    internal async Task<List<CatalogueReference>> ReferenceProductsAsync(CancellationToken token)
     {
-        using var db = Open();
-        CheckImported(db);
+        await using var db = await OpenAsync(token).ConfigureAwait(false);
+        await CheckImportedAsync(db, token).ConfigureAwait(false);
         using var command = Command(db, """
             SELECT symbol, name FROM dbo.catalog_products
             WHERE COALESCE(decision, N'') <> N'NOT_MEDICINE'
             ORDER BY name, symbol;
             """);
         var result = new List<CatalogueReference>();
-        using var reader = command.ExecuteReader();
-        while (reader.Read())
+        await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+        while (await reader.ReadAsync(token).ConfigureAwait(false))
             result.Add(new(reader.GetString(0), reader.GetString(1)));
         return result;
     }
@@ -160,7 +200,11 @@ internal sealed class CatalogueService(ConnectionSettingsStore archiveSettings)
     /// Parameterized batches avoid opening one SQL connection per row.
     /// </summary>
     internal (Dictionary<string, List<CatalogueVariantModel>> Variants, HashSet<string> NonMedicines) VariantsForSymbols(
-        IEnumerable<string> symbols)
+        IEnumerable<string> symbols) => Task.Run(() => VariantsForSymbolsAsync(symbols, CancellationToken.None))
+            .GetAwaiter().GetResult();
+
+    internal async Task<(Dictionary<string, List<CatalogueVariantModel>> Variants, HashSet<string> NonMedicines)> VariantsForSymbolsAsync(
+        IEnumerable<string> symbols, CancellationToken token)
     {
         string[] unique = symbols.Select(x => x.Trim())
             .Where(x => x.Length is > 0 and <= 128)
@@ -171,10 +215,21 @@ internal sealed class CatalogueService(ConnectionSettingsStore archiveSettings)
         var nonMedicines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (unique.Length == 0) return (result, nonMedicines);
 
-        using var db = Open();
-        CheckImported(db);
-        string eggs = HasEggsColumn(db) ? "v.eggs" : "NULL";
-        string shortColumns = CatalogueWithdrawalSql.Columns(CatalogueWithdrawalSql.Exists(db), eggs);
+        await using var db = await OpenAsync(token).ConfigureAwait(false);
+        await CheckImportedAsync(db, token).ConfigureAwait(false);
+        string eggs;
+        bool hasShortColumns;
+        using (var probe = Command(db, """
+            SELECT CASE WHEN COL_LENGTH(N'dbo.catalog_variants', N'eggs') IS NULL THEN 0 ELSE 1 END,
+                OBJECT_ID(N'dbo.catalog_variant_withdrawal', N'U');
+            """))
+        await using (var reader = await probe.ExecuteReaderAsync(token).ConfigureAwait(false))
+        {
+            await reader.ReadAsync(token).ConfigureAwait(false);
+            eggs = reader.GetInt32(0) == 1 ? "v.eggs" : "NULL";
+            hasShortColumns = !reader.IsDBNull(1);
+        }
+        string shortColumns = CatalogueWithdrawalSql.Columns(hasShortColumns, eggs);
         foreach (var batch in unique.Chunk(90))
         {
             var args = batch.Select((_, i) => "@symbol" + i).ToArray();
@@ -194,8 +249,8 @@ internal sealed class CatalogueService(ConnectionSettingsStore archiveSettings)
             for (int i = 0; i < batch.Length; i++)
                 cmd.Parameters.Add(args[i], SqlDbType.NVarChar, 128)
                     .Value = batch[i].ToUpperInvariant();
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
+            await using var reader = await cmd.ExecuteReaderAsync(token).ConfigureAwait(false);
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
             {
                 string Value(int index) => reader.IsDBNull(index)
                     ? "" : reader.GetString(index);

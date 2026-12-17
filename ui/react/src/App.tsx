@@ -21,7 +21,7 @@ import {Suspense, lazy} from "react";
 import {ListFormattingPanel,useListFormatting} from "./ListFormatting";
 import {useListPagination} from "./ListPagination";
 import {moveColumn as reorderColumn,useTableMouseLayout} from "./TableMouseLayout";
-import { useEffect, useMemo, useState, useRef } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useState, useRef } from "react";
 import {
   Alert, Button, Card, Checkbox, ConfigProvider, DatePicker, Descriptions, Dropdown, Empty,
   Form, Input, InputNumber, Popover, Segmented, Select, Space, Spin, Steps, Switch,
@@ -30,7 +30,7 @@ import {
 import type {ThemeConfig} from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { invoke, isDesktop } from "./bridge";
-import CataloguePage from "./CataloguePage";
+
 import {useExpiryTableLayout} from "./ExpiryTableLayout";
 import {ExpandedEditTarget,ListParametersMenu,TableContextTrigger,useListColumnLayout} from "./ListColumnLayout";
 import {SubiektDatabaseSettings,ProgramDatabaseSettings} from "./DatabaseSettings";
@@ -40,6 +40,7 @@ import type { PricePrintOptions, PricePrintRow } from "./PricePrint";
 import type { BackupProgress } from "./bridge";
 import type { DocumentKind, DocumentRow, DocumentsResult, DatePeriod } from "./bridge";
 
+const CataloguePage = lazy(() => import("./CataloguePage"));
 const ChplPdfViewer = lazy(() => import("./ChplPdfViewer"));
 const CardPdfPreview = lazy(() => import("./CardPdfPreview"));
 const FluentNavigation = lazy(() => import("./FluentNavigation")) as typeof import("./FluentNavigation").default;
@@ -98,7 +99,7 @@ interface MedicineExpiry {
   name: string; batch: string; expires: string | null; received: string | null; remaining: number;
   warehouseName: string; deliveriesConfirmed: boolean; productId: number; movementId: number;
 }
-interface SavedCard { id: string; date: string; client: string; shortClient?: string; document: string; number: string; }
+interface SavedCard { id: string; date: string; client: string; shortClient?: string; document: string; number: string; lookupScope?:string; lookupPayerId?:number|null; }
 interface SaveResult {duplicate: boolean; duplicateId: string | null; number: string | null; id: string | null; html: string | null;}
 interface StoredCard {
   fields: Record<string, string>;
@@ -161,16 +162,17 @@ function getSkinPreset(layout: LayoutName) {
   return Object.hasOwn(skinPresets,layout)?skinPresets[layout as PresetName]:undefined;
 }
 const palettes = ["light", "dark", "sea"] as const;
+const amountFormat = new Intl.NumberFormat("pl-PL", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const dateFormat = new Intl.DateTimeFormat("pl-PL");
 const currency = (n: number | null, unit = "zł") =>
-  n === null ? "—" : new Intl.NumberFormat("pl-PL", {minimumFractionDigits: 2, maximumFractionDigits: 2})
-    .format(n) + " " + unit;
+  n === null ? "—" : amountFormat.format(n) + " " + unit;
 function localDateTime() {
   const d = new Date();
   const local = new Date(d.getTime() - d.getTimezoneOffset()*60000);
   return local.toISOString().slice(0,16);
 }
 const date = (value: string | null) => value
-  ? new Intl.DateTimeFormat("pl-PL").format(new Date(value)) : "—";
+  ? dateFormat.format(new Date(value)) : "—";
 function ErrorNotice({error}: {error: string}) {
   return error ? <Alert className="notice" type="error" showIcon title={error}/> : null;
 }
@@ -195,8 +197,19 @@ function useRemote<T>(action: string, payload: Record<string, unknown>, deps: un
     const controller = new AbortController();
     const refresh = forceRefresh.current;
     forceRefresh.current = false;
-    setBusy(true); setError("");
     const queryKey=[action,cacheScope,key];
+    if(cacheScope!==undefined&&!refresh){
+      const cached=readCache.getQueryState<T>(queryKey);
+      const staleTime=readCache.getDefaultOptions().queries?.staleTime;
+      if(cached?.status==="success"&&cached.data!==undefined&&!cached.isInvalidated&&
+          typeof staleTime==="number"&&Date.now()-cached.dataUpdatedAt<staleTime){
+        const data=cached.data;
+        setResponse(previous=>previous?.key===key&&previous.data===data?previous:{key,data});
+        setBusy(false);setError("");
+        return;
+      }
+    }
+    setBusy(true); setError("");
     const load=(signal?:AbortSignal)=>invoke<T>(action,
       refresh ? {...payload,refresh:true}:payload,undefined,
       signal?AbortSignal.any([controller.signal,signal]):controller.signal);
@@ -210,14 +223,20 @@ function useRemote<T>(action: string, payload: Record<string, unknown>, deps: un
     })
       .catch(reason => { if (!expired) setError(reason instanceof Error ? reason.message : String(reason)); })
       .finally(() => { if (!expired) setBusy(false); });
-    return () => { expired = true; controller.abort(); };
+    return () => {
+      expired = true;
+      controller.abort();
+      if(cacheScope!==undefined&&!refresh)
+        void readCache.cancelQueries({queryKey,exact:true});
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [action, key, tick, enabled, cacheScope]);
   const data = response && (!sameKeyOnly || response.key===key) ? response.data : null;
-  return {data, busy, error, reload: () => {
+  const reload = useCallback(() => {
     forceRefresh.current = true;
     setTick(n => n + 1);
-  }};
+  }, []);
+  return {data, busy, error, reload};
 }
 
 function Documents({active, compact, cacheScope, beforeOpen, onOpen, onEditSaved, toolbar}: {
@@ -259,22 +278,24 @@ function Documents({active, compact, cacheScope, beforeOpen, onOpen, onEditSaved
   const until = period==="custom" ? endDate : "";
   const {data, busy, error, reload} = useRemote<DocumentsResult>(
     "searchDocuments", {kind, period, query: search, startDate:from, endDate:until},
-    [kind, period, search, from, until], true, true, cacheScope);
-  const documentNumbers=Array.from(new Set(data?.items.map(item=>item.number)??[]));
+    [kind, period, search, from, until], active, true, cacheScope);
+  const documentNumbers=useMemo(()=>Array.from(new Set(data?.items.map(item=>item.number)??[])),[data]);
   const relatedCards=useRemote<Array<{document:string;number:string}>>(
     "documentTreatmentCards",{numbers:documentNumbers},documentNumbers,active&&documentNumbers.length>0,true);
   useEffect(()=>{
-    if(!active)return;
     const refresh=(event:StorageEvent)=>{if(event.key===savedCardsChangeKey)relatedCards.reload();};
     window.addEventListener("storage",refresh);
     return()=>window.removeEventListener("storage",refresh);
-  },[active,relatedCards.reload]);
-  const cardsByDocument=new Map<string,string[]>();
-  for(const card of relatedCards.data??[]){
-    const numbers=cardsByDocument.get(card.document)??[];
-    numbers.push(card.number);
-    cardsByDocument.set(card.document,numbers);
-  }
+  },[relatedCards.reload]);
+  const cardsByDocument=useMemo(()=>{
+    const map=new Map<string,string[]>();
+    for(const card of relatedCards.data??[]){
+      const numbers=map.get(card.document)??[];
+      numbers.push(card.number);
+      map.set(card.document,numbers);
+    }
+    return map;
+  },[relatedCards.data]);
   const refreshDocuments=()=>{reload();relatedCards.reload();};
   useEffect(()=>{setPage(1);},[kind,period,search,from,until]);
   const allPageSize=Math.max(500,data?.items.length??0);
@@ -725,11 +746,12 @@ function Treatment({draft, compact, active, toolbar, wizard: wizardEnabled, shor
   }, [draft]);
   useEffect(()=>{
     if(!draft){setSuggestions([]);return;}
-    let cancelled=false;
+    const request=new AbortController();
     setSuggestBusy(true);setSuggestError("");setSuggestions([]);
-    void invoke<TreatmentSuggestionList>("treatmentSuggestions",{draftId:draft.draftId,speciesGroup,useRemembered:wizard||remember})
+    void invoke<TreatmentSuggestionList>("treatmentSuggestions",{draftId:draft.draftId,speciesGroup,useRemembered:wizard||remember},
+      undefined,request.signal)
       .then(result=>{
-        if(cancelled||!result)return;
+        if(request.signal.aborted||!result)return;
         setSuggestError(result.preferenceWarning??"");
         setSuggestionGroup(speciesGroup);
         setSuggestions(result.items);
@@ -744,24 +766,24 @@ function Treatment({draft, compact, active, toolbar, wizard: wizardEnabled, shor
         setRowSpeciesGroups(applied);
         setCompatibilityDraftId(draft.draftId);
       })
-      .catch(e=>{if(!cancelled){setSuggestions([]);setSuggestError(
+      .catch(e=>{if(!request.signal.aborted){setSuggestions([]);setSuggestError(
         e instanceof Error?e.message:String(e));}})
-      .finally(()=>{if(!cancelled)setSuggestBusy(false);});
-    return()=>{cancelled=true;};
+      .finally(()=>{if(!request.signal.aborted)setSuggestBusy(false);});
+    return()=>request.abort();
   },[draft,suggestTick,speciesGroup,wizard,remember]);
   const loadChoices=active&&(drugStep&&remember||variantModal!==null);
   useEffect(()=>{
     if(!draft||!loadChoices)return;
-    let active=true;
-    void invoke<SavedChoiceList>("readTreatmentChoices",{draftId:draft.draftId,speciesGroup})
+    const request=new AbortController();
+    void invoke<SavedChoiceList>("readTreatmentChoices",{draftId:draft.draftId,speciesGroup},undefined,request.signal)
       .then(data=>{
-        if(!active)return;
+        if(request.signal.aborted)return;
         const preferences:Record<string,SavedChoice>={};
         for(const item of data.items)preferences[item.symbol.trim().toUpperCase()]=item;
         setSavedChoices(preferences);setSavedChoicesGroup(speciesGroup);setChoiceError("");
       })
-      .catch(error=>{if(active)setChoiceError(error instanceof Error?error.message:String(error));});
-    return()=>{active=false;};
+      .catch(error=>{if(!request.signal.aborted)setChoiceError(error instanceof Error?error.message:String(error));});
+    return()=>request.abort();
   },[draft?.draftId,loadChoices,speciesGroup,suggestTick]);
 
   useEffect(()=>{
@@ -1773,9 +1795,9 @@ function Treatment({draft, compact, active, toolbar, wizard: wizardEnabled, shor
   </>;
 }
 
-function Prices({onCatalogue,toolbar}: {onCatalogue: (symbol: string, direct?: boolean, expanded?: boolean) => void; toolbar:HTMLDivElement|null}) {
+function Prices({active,onCatalogue,toolbar}: {active:boolean;onCatalogue: (symbol: string, direct?: boolean, expanded?: boolean) => void; toolbar:HTMLDivElement|null}) {
   const [activePriceSymbol,setActivePriceSymbol]=useState("");
-  const levels=useRemote<PriceLevel[]>("priceLevels",{},[]);
+  const levels=useRemote<PriceLevel[]>("priceLevels",{},[],active);
   const [level,setLevel]=useState<number|null>(null);
   const [net,setNet]=useState(false);
   useEffect(()=>{
@@ -1785,7 +1807,7 @@ function Prices({onCatalogue,toolbar}: {onCatalogue: (symbol: string, direct?: b
   },[levels.data,level]);
   // The C# bridge calculates the six catalogue withdrawal formats from one
   // cached SQL snapshot; switching display formats below is client-only.
-  const prices=useRemote<PricePrintRow[]>("prices",{level,net},[level,net],level!==null);
+  const prices=useRemote<PricePrintRow[]>("prices",{level,net},[level,net],active&&level!==null,true);
   const [settings,setSettings]=useState<PricePrintOptions>(defaultPricePrint);
   const printSettingsWrites=useRef<Promise<unknown>>(Promise.resolve());
   const [settingsBusy,setSettingsBusy]=useState(true);
@@ -1804,18 +1826,18 @@ function Prices({onCatalogue,toolbar}: {onCatalogue: (symbol: string, direct?: b
       .finally(()=>{if(live)setSettingsBusy(false);});
     return()=>{live=false;};
   },[]);
-  const all=prices.data??[];
-  const q=filter.trim().toLocaleLowerCase("pl");
-  const rows=all.filter(row=>
-    (!q||row.name.toLocaleLowerCase("pl").includes(q)||row.symbol.toLocaleLowerCase("pl").includes(q))
-    &&(!onlyMissing||row.needsCompletion));
-  const selected=rows.filter(row=>!excluded.has(row.symbol));
+  const all=useMemo(()=>prices.data??[],[prices.data]);
+  const q=useDeferredValue(filter).trim().toLocaleLowerCase("pl");
+  const searchRows=useMemo(()=>all.map(row=>({row,name:row.name.toLocaleLowerCase("pl"),symbol:row.symbol.toLocaleLowerCase("pl")})),[all]);
+  const rows=useMemo(()=>searchRows.filter(({row,name,symbol})=>
+    (!q||name.includes(q)||symbol.includes(q))&&(!onlyMissing||row.needsCompletion)).map(({row})=>row),[searchRows,q,onlyMissing]);
+  const selected=useMemo(()=>rows.filter(row=>!excluded.has(row.symbol)),[rows,excluded]);
   const [withdrawalOverrides,setWithdrawalOverrides]=useState<Map<string,{source:string;value:string}>>(()=>new Map());
-  const assistantPrices=selected.map(row=>({
+  const assistantPrices=useMemo(()=>selected.map(row=>({
     id:row.symbol,label:row.name,source:withdrawalText(row,settings)
-  })).filter(entry=>entry.source?.trim());
-  const printRows=selected.map(row=>({...row,withdrawalOverride:withdrawalOverrides.get(row.symbol)}));
-  const missingCount=all.filter(row=>row.needsCompletion).length;
+  })).filter(entry=>entry.source?.trim()),[selected,settings]);
+  const printRows=useMemo(()=>selected.map(row=>({...row,withdrawalOverride:withdrawalOverrides.get(row.symbol)})),[selected,withdrawalOverrides]);
+  const missingCount=useMemo(()=>all.filter(row=>row.needsCompletion).length,[all]);
   const toggle=(symbol:string,value:boolean)=>setExcluded(current=>{
     const next=new Set(current);
     if(value)next.delete(symbol);else next.add(symbol);
@@ -1854,7 +1876,7 @@ function Prices({onCatalogue,toolbar}: {onCatalogue: (symbol: string, direct?: b
         ? <Button size="small" onClick={()=>onCatalogue(row.symbol,true)}>Uzupełnij</Button>
         : <Tag color="green">Warianty SQL</Tag>}
   ];
-  const listLayout=useListColumnLayout("prices",columns);
+  const listLayout=useListColumnLayout("prices",columns,active);
   const pagination=useListPagination("prices",rows.length,40);
   return <>
     {toolbar&&createPortal(<Space wrap>
@@ -1864,7 +1886,7 @@ function Prices({onCatalogue,toolbar}: {onCatalogue: (symbol: string, direct?: b
       <Button onClick={()=>setShowSettings(true)} disabled={settingsBusy||!all.length}>
         Ustawienia wydruku
       </Button>
-      <Button type="primary" disabled={settingsBusy||!selected.length} onClick={()=>setShowPreview(true)}>
+      <Button type="primary" disabled={settingsBusy||prices.busy||!!prices.error||!selected.length} onClick={()=>setShowPreview(true)}>
         Drukuj ({selected.length})
       </Button>
     </Space>,toolbar)}
@@ -1887,6 +1909,7 @@ function Prices({onCatalogue,toolbar}: {onCatalogue: (symbol: string, direct?: b
         <Space><Switch checked={net} onChange={setNet}/> Cena netto</Space>
       </div>
       <ErrorNotice error={levels.error||(level===null?"":prices.error)||settingsError}/>
+      {prices.busy&&prices.data&&<Typography.Text type="secondary">Aktualizuję cennik z SQL…</Typography.Text>}
       <Space wrap style={{marginBottom:12}}>
         <Button type={onlyMissing?"primary":"default"}
           onClick={()=>setOnlyMissing(prev=>!prev)}>
@@ -1902,7 +1925,7 @@ function Prices({onCatalogue,toolbar}: {onCatalogue: (symbol: string, direct?: b
           const next=new Set(current);rows.forEach(row=>next.add(row.symbol));return next;
         })}>Odznacz widoczne</Button>
       </Space>
-      <ListParametersMenu fillHeight onOpen={listLayout.openColumns}><Table grid={listLayout.grid} {...listLayout.tableProps} rowKey={(row,index)=>row.symbol||String(index)} loading={prices.busy&&level!==null}
+      <ListParametersMenu fillHeight onOpen={listLayout.openColumns}><Table grid={listLayout.grid} {...listLayout.tableProps} rowKey={(row,index)=>row.symbol||String(index)} loading={prices.busy&&!prices.data&&level!==null}
         onRow={row=>({onClick:()=>setActivePriceSymbol(row.symbol)})}
         dataSource={rows} columns={listLayout.columns}
         pagination={pagination}
@@ -1937,8 +1960,8 @@ function Prices({onCatalogue,toolbar}: {onCatalogue: (symbol: string, direct?: b
   </>;
 }
 
-function Expiry() {
-  const remote=useRemote<MedicineExpiry[]>("expiries",{},[]);
+function Expiry({active}:{active:boolean}) {
+  const remote=useRemote<MedicineExpiry[]>("expiries",{},[],active);
   const [range,setRange]=useState("all");
   const [query,setQuery]=useState("");
   const [receivedFrom,setReceivedFrom]=useState("");
@@ -1948,8 +1971,8 @@ function Expiry() {
   const dayNumber=(text:string)=>Math.floor(Date.parse(text+"T00:00:00Z")/86400000);
   const days=(row:MedicineExpiry)=>row.expires
     ? dayNumber(row.expires.slice(0,10))-dayNumber(today) : null;
-  const normalized=query.trim().toLocaleLowerCase("pl");
-  const rows=(remote.data??[]).filter(row=>{
+  const normalized=useDeferredValue(query).trim().toLocaleLowerCase("pl");
+  const rows=useMemo(()=>(remote.data??[]).filter(row=>{
     if(normalized && ![row.name,row.batch,row.warehouseName].some(value=>
       value.toLocaleLowerCase("pl").includes(normalized)))return false;
     if(receivedFrom && (!row.received || row.received.slice(0,10)<receivedFrom))return false;
@@ -1962,7 +1985,7 @@ function Expiry() {
     if(!a.expires)return 1;
     if(!b.expires)return -1;
     return a.expires.localeCompare(b.expires)||a.name.localeCompare(b.name,"pl");
-  });
+  }),[remote.data,normalized,receivedFrom,receivedTo,range,today]);
   const expiryColumns:ColumnsType<MedicineExpiry> = [
           {key:"name",title:"Lek",dataIndex:"name",sorter:(a,b)=>a.name.localeCompare(b.name,"pl")},
           {key:"batch",title:"Seria",dataIndex:"batch",width:150,
@@ -1980,7 +2003,7 @@ function Expiry() {
             <Tag>Brak daty</Tag> : days(row)!<0 ? <Tag color="red">Przeterminowane</Tag> :
               days(row)!<=30 ? <Tag color="orange">Do 30 dni</Tag> : <Tag color="green">Aktualne</Tag>}
   ];
-  const expiryLayout=useExpiryTableLayout(expiryColumns);
+  const expiryLayout=useExpiryTableLayout(expiryColumns,active);
   const pagination=useListPagination("expiry",rows.length,40);
   return <>
     <div className="page-heading list-heading-actions"><Space>
@@ -1999,8 +2022,9 @@ function Expiry() {
         </Button>
       </Space>
       <ErrorNotice error={remote.error}/>
+      {remote.busy&&remote.data&&<Typography.Text type="secondary">Aktualizuję stany magazynowe z SQL…</Typography.Text>}
       <ListParametersMenu fillHeight onOpen={expiryLayout.openColumns}><Table grid={expiryLayout.grid} {...expiryLayout.tableProps} rowKey={(x,index)=>x.productId+"-"+x.movementId+"-"+index}
-        loading={remote.busy} dataSource={rows}
+        loading={remote.busy&&!remote.data} dataSource={rows}
         pagination={pagination} scroll={{x:1040,y:"100%"}}
         columns={expiryLayout.columns}/></ListParametersMenu>
       <Typography.Text type="secondary">
@@ -2185,8 +2209,8 @@ function StandaloneCardButton(){
   </>;
 }
 
-function SavedCards({initialCardId,initialEdit,onInitialCardOpened}:{
-  initialCardId:string|null;initialEdit:boolean;onInitialCardOpened:()=>void;
+function SavedCards({active,initialCardId,initialEdit,onInitialCardOpened}:{
+  active:boolean;initialCardId:string|null;initialEdit:boolean;onInitialCardOpened:()=>void;
 }) {
   const [trash,setTrash]=useState(false);
   const [query,setQuery]=useState("");
@@ -2219,18 +2243,37 @@ function SavedCards({initialCardId,initialEdit,onInitialCardOpened}:{
   const [exportingId,setExportingId]=useState<string|null>(null);
   const [purgeError,setPurgeError]=useState("");
   const [notice,setNotice]=useState("");
-  const [archiveRevision,setArchiveRevision]=useState(0);
+  const remote=useRemote<SavedCard[]>("savedCards",
+    {trash,query:search,date:treatmentDate,deferShortNames:true},[trash,search,treatmentDate],active,true);
   useEffect(()=>{
     const changed=(event:StorageEvent)=>{
-      if(event.key===savedCardsChangeKey)setArchiveRevision(revision=>revision+1);
+      if(event.key===savedCardsChangeKey)remote.reload();
     };
     window.addEventListener("storage",changed);
     return()=>window.removeEventListener("storage",changed);
-  },[]);
-  const remote=useRemote<SavedCard[]>("savedCards",
-    {trash,query:search,date:treatmentDate},[trash,search,treatmentDate,archiveRevision]);
+  },[remote.reload]);
+  // Display the archive as soon as its own database answers. Historical short
+  // names are decorative and must never hold up the list or opening a card.
+  const [shortClients,setShortClients]=useState<Record<string,string>>({});
+  const namedList=useRef<SavedCard[]|null>(null);
   useEffect(()=>{
-    if(!initialCardId)return;
+    if(!active||!remote.data||namedList.current===remote.data)return;
+    const sourceList=remote.data;
+    const entries=remote.data.filter(row=>row.lookupPayerId&&row.lookupScope)
+      .map(row=>({id:row.id,document:row.document,payerId:row.lookupPayerId,scope:row.lookupScope}));
+    if(!entries.length){namedList.current=sourceList;setShortClients({});return;}
+    const controller=new AbortController();
+    void invoke<Record<string,string>>("savedCardShortNames",{entries},undefined,controller.signal)
+      .then(names=>{if(!controller.signal.aborted){namedList.current=sourceList;setShortClients(names);}})
+      .catch(()=>{/* Full archived name remains available if Subiekt is offline. */});
+    return()=>controller.abort();
+  },[active,remote.data]);
+  const savedRows=useMemo(()=>(remote.data??[]).map(row=>{
+    const shortClient=(row.lookupPayerId?shortClients[row.id]:undefined)||row.shortClient;
+    return shortClient?{...row,shortClient}:row;
+  }),[remote.data,shortClients]);
+  useEffect(()=>{
+    if(!active||!initialCardId)return;
     let active=true;
     setTrash(false);setSelected(null);setCard(null);setEditDraft(null);setEditing(false);
     void invoke<StoredCard>("savedCard",{id:initialCardId,trash:false})
@@ -2252,7 +2295,7 @@ function SavedCards({initialCardId,initialEdit,onInitialCardOpened}:{
       });
     return()=>{active=false;};
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  },[initialCardId,initialEdit]);
+  },[active,initialCardId,initialEdit]);
   const open=async (row: SavedCard) => {
     setEditing(false);setEditDraft(null);setCard(null);setSelected(row);
     try{
@@ -2435,14 +2478,14 @@ function SavedCards({initialCardId,initialEdit,onInitialCardOpened}:{
           </Space>}
 
   ];
-  const savedLayout=useListColumnLayout("saved-cards",savedColumns);
+  const savedLayout=useListColumnLayout("saved-cards",savedColumns,active);
   const pagination=useListPagination("saved-cards",remote.data?.length??0,35);
   return <>
     <div className="page-heading list-heading-actions">
       <Space><Segmented value={trash?"trash":"active"} onChange={v=>setTrash(v==="trash")}
         options={[{label:"Archiwum",value:"active"},{label:"Kosz",value:"trash"}]}/>
       {!trash&&<StandaloneCardButton/>}
-      <Button onClick={remote.reload}>Odśwież</Button></Space></div>
+      <Button onClick={remote.reload} loading={remote.busy}>Odśwież</Button></Space></div>
     <Card className="fill-list-card">
       <Space wrap align="end" style={{marginBottom:12}}>
         <Input.Search allowClear value={query} onChange={e=>setQuery(e.target.value)}
@@ -2458,8 +2501,9 @@ function SavedCards({initialCardId,initialEdit,onInitialCardOpened}:{
         {treatmentDate&&<Button onClick={()=>setTreatmentDate("")}>Wyczyść datę</Button>}
       </Space>
       <ErrorNotice error={error || remote.error}/>
+      {remote.busy&&remote.data&&<Typography.Text type="secondary">Aktualizuję listę kart z SQL…</Typography.Text>}
       {notice&&<Alert className="notice" type="info" showIcon title={notice}/>}
-      <ListParametersMenu fillHeight onOpen={savedLayout.openColumns}><Table grid={savedLayout.grid} {...savedLayout.tableProps} rowKey="id" loading={remote.busy} dataSource={remote.data ?? []}
+      <ListParametersMenu fillHeight onOpen={savedLayout.openColumns}><Table grid={savedLayout.grid} {...savedLayout.tableProps} rowKey="id" loading={remote.busy&&!remote.data} dataSource={savedRows}
         scroll={{x:800,y:"100%"}} pagination={pagination}
         onRow={row=>({onDoubleClick:()=>{void open(row);}})}
         columns={savedLayout.columns}/></ListParametersMenu>
@@ -2851,7 +2895,7 @@ interface RestoreOutcome {
   cancelled:boolean;database?:string;sourcePath?:string;
   safetyBackupPath?:string|null;message?:string;
 }
-function RestorePanel() {
+function RestorePanel({onRestored}:{onRestored:()=>void}) {
   const [file,setFile]=useState<RestorePickerResult|null>(null);
   const [confirmation,setConfirmation]=useState("");
   const [busy,setBusy]=useState(false);
@@ -2891,7 +2935,7 @@ function RestorePanel() {
             setResult((restored.message||"Odtwarzanie zakończone.")+
               (restored.safetyBackupPath?"\nKopia sprzed odtwarzania: "+restored.safetyBackupPath:"")+
               "\nZalecane ponowne uruchomienie ReactKL i odświeżenie pozostałych stanowisk.");
-            setFile(null);setConfirmation("");
+            setFile(null);setConfirmation("");onRestored();
           }
         }catch(e){setError(e instanceof Error?e.message:String(e));}
         finally{setBusy(false);}
@@ -3053,7 +3097,7 @@ function SettingsPage({onSubiektSaved,wizard,onWizardChange,appearance,workflowP
       {key:"clinic",label:"Dane lecznicy",children:<ClinicSettingsPanel/>},
       {key:"connections",label:"Połączenia SQL",children:<Tabs size="small" activeKey={active} onChange={choose} items={[
         {key:"subiekt",label:"Subiekt GT",children:<SubiektDatabaseSettings onSaved={onSubiektSaved}/>},
-        {key:"program",label:"Baza Karty Leczenia",children:<ProgramDatabaseSettings/>},
+        {key:"program",label:"Baza Karty Leczenia",children:<ProgramDatabaseSettings onSaved={onSubiektSaved}/>},
         {key:"administrator",label:"Konto administratora SQL",children:<ProgramDatabaseSettings administrator/>}
       ]}/>},
       {key:"service",label:"Serwis",children:<Tabs size="small" activeKey={active} onChange={choose} items={[
@@ -3062,7 +3106,7 @@ function SettingsPage({onSubiektSaved,wizard,onWizardChange,appearance,workflowP
             title="Archiwizacja bazy KartyLeczenia"
             description="Do kopii służy połączenie „Baza Karty Leczenia”, a do odtwarzania konto administratora SQL."/>
           <BackupPanel/>
-          <RestorePanel/>
+          <RestorePanel onRestored={onSubiektSaved}/>
         </Space>},
         {key:"updates",label:"Aktualizacje",children:<UpdatePanel/>},
         {key:"performance",label:"Wydajność",children:<PerformanceSettings>{documentPreferences}</PerformanceSettings>}
@@ -3079,6 +3123,11 @@ function useLocalToggle(key:string) {
     try {localStorage.setItem(key,String(value));} catch { /* Session only. */ }
   }] as const;
 }
+
+const DocumentsPage=memo(Documents);
+const SavedCardsPage=memo(SavedCards);
+const PricesPage=memo(Prices);
+const ExpiryPage=memo(Expiry);
 
 export default function App() {
   const [runningVersion,setRunningVersion]=useState("");
@@ -3117,7 +3166,16 @@ export default function App() {
   const [sectionToolbar,setSectionToolbar]=useState<HTMLDivElement|null>(null);
   const [treatmentToolbar,setTreatmentToolbar]=useState<HTMLDivElement|null>(null);
   const [section,setSection]=useState<Section>(treatmentWindow?"treatment":"saved");
+  const [visited,setVisited]=useState<ReadonlySet<Section>>(()=>new Set<Section>([treatmentWindow?"treatment":"saved"]));
+  useEffect(()=>{
+    setVisited(previous=>previous.has(section)?previous:new Set([...previous,section]));
+  },[section]);
+  const showPage=(page:Section)=>section===page||visited.has(page);
   const [subiektRevision,setSubiektRevision]=useState(0);
+  const dataSourceChanged=useCallback(()=>{
+    readCache.clear();
+    setSubiektRevision(revision=>revision+1);
+  },[]);
   const [savedCardToOpen,setSavedCardToOpen]=useState<{id:string;edit:boolean}|null>(null);
   const [draft,setDraft]=useState<Draft|null>(null);
   const [draftSaved,setDraftSaved]=useState(false);
@@ -3135,7 +3193,7 @@ export default function App() {
       void invoke("closeTreatmentWindow").catch(error=>setWindowError(error instanceof Error?error.message:String(error)));
     }else setSection("documents");
   };
-  async function beforeOpenDocument(row:DocumentRow){
+  const beforeOpenDocument=useCallback(async (row:DocumentRow)=>{
     if(!draft)return true;
     if(draft.draftId===String(row.id)&&draft.number===row.number){
       setSection("treatment");
@@ -3151,7 +3209,13 @@ export default function App() {
         onOk:()=>resolve(true),onCancel:()=>resolve(false)
       });
     });
-  }
+  },[draft,draftSaved]);
+  const openDraft=useCallback((next:Draft)=>{setDraft(next);setSection("treatment");},[]);
+  const editSavedCard=useCallback((id:string)=>{setSavedCardToOpen({id,edit:true});setSection("saved");},[]);
+  const initialCardOpened=useCallback(()=>setSavedCardToOpen(null),[]);
+  const openCatalogueFromPrice=useCallback((symbol:string,direct=false,expanded=false)=>{
+    setCatalogueEntry({symbol,direct,expanded});setSection("catalogue");
+  },[]);
   const [wizard,changeWizard]=useLocalToggle("kl.treatmentWizard");
   const [shortcuts,setShortcuts]=useLocalToggle("kl.treatmentShortcuts");
   const [cacheDocuments,setCacheDocuments]=useLocalToggle("kl.cacheDocuments");
@@ -3349,17 +3413,14 @@ export default function App() {
     <label className="workflow-option"><Switch checked={virtualWarnings} onChange={setVirtualWarnings}
       aria-label="Tryb długiej listy ostrzeżeń"/> Tryb długiej listy ostrzeżeń w podsumowaniu</label>
   </>;
-  const content=section==="documents"||section==="treatment"?null:
-    section==="prices"?<Prices toolbar={sectionToolbar} onCatalogue={(symbol,direct=false,expanded=false)=>{setCatalogueEntry({symbol,direct,expanded});setSection("catalogue");}}/>:
-    section==="catalogue"?<CataloguePage toolbar={sectionToolbar} onDirtyChange={setCatalogueDirty}
-      initialEntry={catalogueEntry} onPickerOpened={()=>setCatalogueEntry(null)}/>:
-    section==="expiry"?<Expiry/>:
-    section==="saved"?<SavedCards initialCardId={savedCardToOpen?.id??null} initialEdit={savedCardToOpen?.edit??false}
-      onInitialCardOpened={()=>setSavedCardToOpen(null)}/>:<SettingsPage wizard={wizard} onWizardChange={changeWizard} appearance={controls}
+  const content=section==="catalogue"?<Suspense fallback={<Spin aria-label="Wczytywanie katalogu"/>}>
+      <CataloguePage toolbar={sectionToolbar} onDirtyChange={setCatalogueDirty}
+        initialEntry={catalogueEntry} onPickerOpened={()=>setCatalogueEntry(null)}/>
+    </Suspense>:section==="settings"?<SettingsPage wizard={wizard} onWizardChange={changeWizard} appearance={controls}
         workflowPreferences={workflowPreferences} documentPreferences={
     <label className="workflow-option"><Switch checked={cacheDocuments} onChange={setCacheDocuments}
       aria-label="Podręczna lista dokumentów"/> Podręczna lista dokumentów przez 15 sekund</label>
-        } onSubiektSaved={()=>setSubiektRevision(revision=>revision+1)}/>;
+        } onSubiektSaved={dataSourceChanged}/>:null;
   const skinStyle=preset&&colors&&{
     "--shell-bg":colors.background, "--panel":colors.panel, "--skin-toolbar":colors.toolbar,
     "--line":colors.line, "--text":colors.text, "--subtle":colors.muted,
@@ -3394,16 +3455,25 @@ export default function App() {
         <main className={"main-content"+(section==="settings"?"":" fill-list-content")+(section==="catalogue"?" catalogue-content":"")}>
           {!isDesktop()&&<Alert type="info" className="notice" showIcon
             title="Podgląd przeglądarkowy. Połączenie SQL działa w aplikacji Windows ReactKL."/>}
-          {!treatmentWindow&&<div hidden={section!=="documents"} style={section==="documents"?{display:"contents"}:undefined}>
-            <Documents key={subiektRevision} toolbar={sectionToolbar} compact={compact} active={section==="documents"} cacheScope={cacheDocuments?subiektRevision:undefined} beforeOpen={beforeOpenDocument}
-              onEditSaved={id=>{setSavedCardToOpen({id,edit:true});setSection("saved");}}
-              onOpen={next=>{setDraft(next);setSection("treatment");}}/>
+          {!treatmentWindow&&showPage("documents")&&<div hidden={section!=="documents"} style={section==="documents"?{display:"contents"}:undefined}>
+            <DocumentsPage key={subiektRevision} toolbar={section==="documents"?sectionToolbar:null} compact={compact} active={section==="documents"} cacheScope={cacheDocuments?subiektRevision:undefined} beforeOpen={beforeOpenDocument}
+              onEditSaved={editSavedCard} onOpen={openDraft}/>
+          </div>}
+          {showPage("saved")&&<div hidden={section!=="saved"} style={section==="saved"?{display:"contents"}:undefined}>
+            <SavedCardsPage key={subiektRevision} active={section==="saved"} initialCardId={savedCardToOpen?.id??null} initialEdit={savedCardToOpen?.edit??false}
+              onInitialCardOpened={initialCardOpened}/>
+          </div>}
+          {!treatmentWindow&&showPage("prices")&&<div hidden={section!=="prices"} style={section==="prices"?{display:"contents"}:undefined}>
+            <PricesPage key={subiektRevision} active={section==="prices"} toolbar={section==="prices"?sectionToolbar:null} onCatalogue={openCatalogueFromPrice}/>
+          </div>}
+          {!treatmentWindow&&showPage("expiry")&&<div hidden={section!=="expiry"} style={section==="expiry"?{display:"contents"}:undefined}>
+            <ExpiryPage key={subiektRevision} active={section==="expiry"}/>
           </div>}
           <ErrorNotice error={windowError}/>
           {treatmentWindow&&!draft&&!windowError&&<Spin aria-label="Wczytywanie karty leczenia"/>}
           {treatmentWindow&&section==="saved"&&<Button onClick={()=>setSection("treatment")}>Wróć do tworzonej karty</Button>}
           <div hidden={section!=="treatment"} style={section==="treatment"?{display:"contents"}:undefined}>
-            {(!treatmentWindow||draft)&&<Treatment draft={draft} toolbar={treatmentToolbar} compact={compact} active={section==="treatment"} wizard={wizard} shortcuts={shortcuts} virtualWarnings={virtualWarnings} onSavedChange={setDraftSaved}
+            {(draft||section==="treatment"&&!treatmentWindow)&&<Treatment draft={draft} toolbar={treatmentToolbar} compact={compact} active={section==="treatment"} wizard={wizard} shortcuts={shortcuts} virtualWarnings={virtualWarnings} onSavedChange={setDraftSaved}
               onDocuments={returnToDocuments}
               onOpenSaved={id=>{setSavedCardToOpen({id,edit:false});setSection("saved");}}/>}
           </div>

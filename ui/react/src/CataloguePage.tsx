@@ -98,6 +98,7 @@ export default function CataloguePage({
   const [proposalVerified,setProposalVerified]=useState(false);
   const [pdfNames,setPdfNames]=useState<Record<string,string>>({});
   const [version, setVersion] = useState(0);
+  const lastVersion=useRef(0);
   const [missingRows,setMissingRows]=useState<SubiektProduct[]|null>(null);
   const [missingOpen,setMissingOpen]=useState(false);
   const [missingBusy,setMissingBusy]=useState(false);
@@ -109,6 +110,8 @@ export default function CataloguePage({
   const [pickerError, setPickerError] = useState("");
   const [pickerBusy, setPickerBusy] = useState(false);
   const pickerRequest = useRef(0);
+  const pickerAbort=useRef<AbortController|null>(null);
+  useEffect(()=>()=>pickerAbort.current?.abort(),[]);
   const [msgApi, contextHolder] = message.useMessage();
 
   useEffect(() => {
@@ -117,13 +120,15 @@ export default function CataloguePage({
   }, [input]);
 
   useEffect(() => {
-    let cancelled = false;
+    const request=new AbortController();
+    const refresh=lastVersion.current!==version;
+    lastVersion.current=version;
     setListBusy(true);
-    invoke<CatalogueListing[]>("searchCatalogue", { query })
-      .then(data => { if (!cancelled) setList(data); })
-      .catch(e => { if (!cancelled) setError(e instanceof Error ? e.message : String(e)); })
-      .finally(() => { if (!cancelled) setListBusy(false); });
-    return () => { cancelled = true; };
+    invoke<CatalogueListing[]>("searchCatalogue", {query,refresh},undefined,request.signal)
+      .then(data => { if (!request.signal.aborted) setList(data); })
+      .catch(e => { if (!request.signal.aborted) setError(e instanceof Error ? e.message : String(e)); })
+      .finally(() => { if (!request.signal.aborted) setListBusy(false); });
+    return () => request.abort();
   }, [query, version]);
 
   function loadProduct(data: CatalogueProduct) {
@@ -158,20 +163,23 @@ export default function CataloguePage({
 
   const searchSubiekt = useCallback(async (query: string) => {
     const request = ++pickerRequest.current;
+    pickerAbort.current?.abort();
+    const controller=new AbortController();
+    pickerAbort.current=controller;
     setPickerBusy(true);
     setPickerError("");
     setPickerRows([]);
     setPickerSelection(null);
     try {
-      const rows = await invoke<SubiektProduct[]>("searchSubiektCatalogue", { query: query.trim() });
-      if (request !== pickerRequest.current) return;
+      const rows = await invoke<SubiektProduct[]>("searchSubiektCatalogue", {query:query.trim()},undefined,controller.signal);
+      if (controller.signal.aborted||request !== pickerRequest.current) return;
       setPickerRows(rows);
       if (rows.length === 1) setPickerSelection(rows[0].symbol);
     } catch (error) {
-      if (request === pickerRequest.current)
+      if (!controller.signal.aborted&&request === pickerRequest.current)
         setPickerError(error instanceof Error ? error.message : String(error));
     } finally {
-      if (request === pickerRequest.current) setPickerBusy(false);
+      if (!controller.signal.aborted&&request === pickerRequest.current) setPickerBusy(false);
     }
   }, []);
 
@@ -199,6 +207,7 @@ export default function CataloguePage({
 
   function closePicker() {
     ++pickerRequest.current;
+    pickerAbort.current?.abort();
     setPickerOpen(false);
   }
 

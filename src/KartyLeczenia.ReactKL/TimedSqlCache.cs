@@ -23,6 +23,7 @@ internal sealed class TimedSqlCache<T>(TimeSpan lifetime, int maxEntries = 16,
 
     private readonly object gate = new();
     private long nextInsertionOrder;
+    private long generation;
     private readonly Func<DateTimeOffset> now = clock ?? (() => DateTimeOffset.UtcNow);
     private readonly Dictionary<string, Snapshot> saved = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Flight> running = new(StringComparer.Ordinal);
@@ -43,7 +44,8 @@ internal sealed class TimedSqlCache<T>(TimeSpan lifetime, int maxEntries = 16,
             else
             {
                 Flight? created = null;
-                created = new Flight(ct => FetchAsync(key, query, ct, () => created!));
+                long version = generation;
+                created = new Flight(ct => FetchAsync(key, query, ct, () => created!, version));
                 running[key] = created;
                 flight = created;
             }
@@ -73,7 +75,7 @@ internal sealed class TimedSqlCache<T>(TimeSpan lifetime, int maxEntries = 16,
 
     private async Task<Snapshot> FetchAsync(string key,
         Func<CancellationToken, Task<T>> query, CancellationToken token,
-        Func<Flight> owner)
+        Func<Flight> owner, long version)
     {
         try
         {
@@ -86,11 +88,14 @@ internal sealed class TimedSqlCache<T>(TimeSpan lifetime, int maxEntries = 16,
                 lock (gate)
                 {
                     snapshot = snapshot with { InsertionOrder = ++nextInsertionOrder };
-                    saved[key] = snapshot;
-                    if (saved.Count > maxEntries)
+                    if (version == generation)
                     {
-                        var oldest = saved.MinBy(item => item.Value.InsertionOrder);
-                        saved.Remove(oldest.Key);
+                        saved[key] = snapshot;
+                        if (saved.Count > maxEntries)
+                        {
+                            var oldest = saved.MinBy(item => item.Value.InsertionOrder);
+                            saved.Remove(oldest.Key);
+                        }
                     }
                 }
                 return snapshot;
@@ -112,6 +117,13 @@ internal sealed class TimedSqlCache<T>(TimeSpan lifetime, int maxEntries = 16,
 
     internal void Clear()
     {
-        lock (gate) saved.Clear();
+        lock (gate)
+        {
+            generation++;
+            saved.Clear();
+            // Existing callers may finish, but new readers must not join an
+            // in-flight query from before invalidation or reuse its result.
+            running.Clear();
+        }
     }
 }

@@ -98,3 +98,30 @@ test("compact withdrawal retains both conditions and leaves missing values empty
     "tk. tekst tkanek · ml. warunek A; warunek B");
   assert.equal(compactWithdrawal("", ""), "");
 });
+
+
+test("archive response is independent of delayed historical short names", async () => {
+  const list = invoke("savedCards", {trash:false,query:"",date:"",deferShortNames:true});
+  const listRequest = posted.at(-1);
+  assert.equal(listRequest.deferShortNames,true);
+  const card={id:"0123456789abcdef0123456789abcdef",client:"Pełna nazwa",document:"FS 1/2026"};
+  deliver({data:{id:listRequest._bridgeRequestId,ok:true,data:[card]}});
+  assert.deepEqual(await list,[card]);
+
+  const controller = new AbortController();
+  const names = invoke("savedCardShortNames", {
+    entries:[{id:card.id,document:card.document,payerId:10,scope:"SQL|SUBIEKT"}]
+  },undefined,controller.signal);
+  const namesRequest = posted.at(-1);
+  const detail = invoke("savedCard",{id:card.id,trash:false});
+  const detailRequest = posted.at(-1);
+  deliver({data:{id:detailRequest._bridgeRequestId,ok:true,data:{fields:{"Nr karty":"K/1/2026"}}}});
+  assert.deepEqual(await detail,{fields:{"Nr karty":"K/1/2026"}});
+
+  const rejected = assert.rejects(names,/Anulowano/);
+  controller.abort();
+  assert.equal(posted.at(-1).action,"cancelRequest");
+  assert.equal(posted.at(-1).requestId,namesRequest._bridgeRequestId);
+  await rejected;
+  deliver({data:{id:namesRequest._bridgeRequestId,ok:true,data:{[card.id]:"Skrót"}}});
+});
