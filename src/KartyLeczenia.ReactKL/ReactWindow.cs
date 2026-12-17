@@ -1386,11 +1386,21 @@ internal sealed class ReactWindow : Form
                 result.Truncated, result.Cached, result.LoadedAt, result.CheckedAt, result.Warning
             };
         }
+        if (action == "searchStandaloneOwners")
+            return await FindOwnersAsync(options, ReadTextField(root, "query", 128), null, token);
         if (action == "newStandaloneCard")
         {
             if (treatmentDocument is not null)
                 throw new InvalidOperationException("Utwórz kartę z poziomu archiwum.");
             string owner = ReadTextField(root, "owner", 1000);
+            int? ownerId = null;
+            if (!Flag(root, "manualOwner"))
+            {
+                ownerId = Int(root, "ownerId") ?? throw new ArgumentException("Wybierz właściciela z listy.");
+                var matches = await FindOwnersAsync(options, "", ownerId, token);
+                if (matches.Count != 1 || matches[0].Address != owner)
+                    throw new InvalidOperationException("Dane właściciela zmieniły się. Wybierz go ponownie z listy.");
+            }
             if (owner.Length == 0) throw new ArgumentException("Podaj właściciela i adres.");
             if (!root.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array ||
                 items.GetArrayLength() is < 1 or > 500)
@@ -1410,7 +1420,7 @@ internal sealed class ReactWindow : Form
                 }));
             }
             string scope = options.Server.ToUpperInvariant() + "|" + options.Database.ToUpperInvariant();
-            OpenTreatmentWindow(new DocumentData("", owner, "", lines, scope),
+            OpenTreatmentWindow(new DocumentData("", owner, "", lines, scope) { PayerId = ownerId },
                 "manual-" + Guid.NewGuid().ToString("N")[..20], "");
             return new { opened = true };
         }
@@ -1843,6 +1853,42 @@ internal sealed class ReactWindow : Form
             }
         }
         throw new InvalidOperationException("Nieznana operacja interfejsu: " + action);
+    }
+
+    private sealed record OwnerOption(int Id, string Symbol, string Address);
+
+    private static async Task<List<OwnerOption>> FindOwnersAsync(ConnectionOptions options,
+        string query, int? id, CancellationToken token)
+    {
+        await using var db = new SqlConnection(options.BuildConnectionString());
+        await db.OpenAsync(token);
+        using var command = new SqlCommand("""
+            SELECT TOP (50) k.kh_Id, k.kh_Symbol,
+                COALESCE(NULLIF(LTRIM(RTRIM(a.adr_NazwaPelna)), N''), a.adr_Nazwa),
+                a.adr_Adres, a.adr_Kod, a.adr_Miejscowosc
+            FROM dbo.kh__Kontrahent k
+            JOIN dbo.adr__Ewid a ON a.adr_IdObiektu=k.kh_Id AND a.adr_TypAdresu=1
+            WHERE (@id IS NOT NULL AND k.kh_Id=@id)
+               OR (@id IS NULL AND (@query=N'' OR CHARINDEX(@query,
+                   CONCAT(k.kh_Symbol,N' ',a.adr_Nazwa,N' ',a.adr_NazwaPelna,N' ',
+                          a.adr_Adres,N' ',a.adr_Kod,N' ',a.adr_Miejscowosc,N' ',a.adr_NIP))>0))
+            ORDER BY a.adr_Nazwa, k.kh_Id
+            OPTION (RECOMPILE);
+            """, db) { CommandTimeout = 10 };
+        command.Parameters.Add("@id", System.Data.SqlDbType.Int).Value = (object?)id ?? DBNull.Value;
+        command.Parameters.Add("@query", System.Data.SqlDbType.NVarChar, 128).Value = query;
+        var result = new List<OwnerOption>();
+        await using var reader = await command.ExecuteReaderAsync(token);
+        while (await reader.ReadAsync(token))
+        {
+            string Part(int index) => Convert.ToString(reader[index])?.Trim() ?? "";
+            string name = Part(2);
+            if (name.Length == 0) continue;
+            string address = string.Join("\n", new[] { name, Part(3), (Part(4) + " " + Part(5)).Trim() }
+                .Where(line => line.Length > 0));
+            result.Add(new OwnerOption(reader.GetInt32(0), Part(1), address));
+        }
+        return result;
     }
 
     private void OpenTreatmentWindow(DocumentData document, string key, string shortPayer)

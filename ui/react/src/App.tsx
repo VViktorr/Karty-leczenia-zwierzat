@@ -2013,7 +2013,36 @@ function Expiry() {
 function StandaloneCardButton(){
   const blank=()=>({product:"",symbol:"",quantity:"",batch:"",manual:false});
   const [open,setOpen]=useState(false);
-  const [owner,setOwner]=useState("");
+  type OwnerOption={id:number;symbol:string;address:string};
+  const [manualOwner,setManualOwner]=useState(false);
+  const [typedOwner,setTypedOwner]=useState("");
+  const [selectedOwner,setSelectedOwner]=useState<OwnerOption>();
+  const [ownerQuery,setOwnerQuery]=useState("");
+  const [owners,setOwners]=useState<OwnerOption[]>([]);
+  const [ownerLoading,setOwnerLoading]=useState(false);
+  const [ownerError,setOwnerError]=useState("");
+  const owner=manualOwner?typedOwner:selectedOwner?.address??"";
+  function resetOwner(){
+    setManualOwner(false);setTypedOwner("");setSelectedOwner(undefined);setOwnerQuery("");
+    setOwners([]);setOwnerError("");
+  }
+  useEffect(()=>{
+    if(!open||manualOwner)return;
+    const controller=new AbortController();
+    setOwnerLoading(true);setOwnerError("");setOwners([]);
+    const timer=window.setTimeout(async()=>{
+      try{
+        const result=await invoke<OwnerOption[]>("searchStandaloneOwners",
+          {query:ownerQuery.trim()},undefined,controller.signal);
+        if(!controller.signal.aborted)setOwners(result);
+      }catch{
+        if(!controller.signal.aborted)setOwnerError("Nie udało się pobrać kontrahentów z Subiekta GT. Możesz wpisać dane ręcznie.");
+      }finally{
+        if(!controller.signal.aborted)setOwnerLoading(false);
+      }
+    },ownerQuery?250:0);
+    return ()=>{window.clearTimeout(timer);controller.abort();};
+  },[open,manualOwner,ownerQuery]);
   const [items,setItems]=useState([blank()]);
   const [products,setProducts]=useState<{symbol:string;name:string}[]>([]);
   const [loading,setLoading]=useState(false);
@@ -2038,8 +2067,8 @@ function StandaloneCardButton(){
     if(busy)return;
     setBusy(true);setError("");
     try{
-      await invoke("newStandaloneCard",{owner,items});
-      setOpen(false);setOwner("");setItems([blank()]);
+      await invoke("newStandaloneCard",{owner,manualOwner,ownerId:manualOwner?null:selectedOwner?.id,items});
+      setOpen(false);resetOwner();setItems([blank()]);
     }catch(e){setError(e instanceof Error?e.message:String(e));}
     finally{setBusy(false);}
   }
@@ -2047,11 +2076,26 @@ function StandaloneCardButton(){
     <Button type="primary" loading={loading} onClick={()=>void start()}>Nowa karta bez dokumentu</Button>
     <Modal open={open} className="kl-dialog-standalone-card" width={860}
       title="Nowa karta bez dokumentu Subiekta GT" okText="Przejdź do kreatora" cancelText="Anuluj"
-      confirmLoading={busy} onCancel={()=>{if(!busy){setOpen(false);setOwner("");setItems([blank()]);}}} onOk={()=>void submit()}
+      confirmLoading={busy} onCancel={()=>{if(!busy){setOpen(false);resetOwner();setItems([blank()]);}}} onOk={()=>void submit()}
       okButtonProps={{disabled:loading||!owner.trim()||items.some(r=>!r.product.trim()||!r.quantity.trim())}}>
-      <label>Właściciel i adres
-        <Input.TextArea rows={3} maxLength={1000} value={owner} onChange={e=>setOwner(e.target.value)}/>
-      </label>
+      <div>Właściciel i adres</div>
+      {manualOwner?<Input.TextArea aria-label="Właściciel i adres" rows={3} maxLength={1000}
+        value={typedOwner} onChange={e=>setTypedOwner(e.target.value)}/>:
+        <>
+          <Select showSearch allowClear filterOption={false} style={{width:"100%"}}
+            aria-label="Właściciel z Subiekta GT" placeholder="Szukaj po nazwie, symbolu, adresie lub NIP"
+            loading={ownerLoading} onSearch={setOwnerQuery} onOpenChange={visible=>{if(!visible)setOwnerQuery("");}}
+            notFoundContent={ownerLoading?"Wyszukiwanie…":"Brak wyników"}
+            value={selectedOwner?.id}
+            labelRender={()=>selectedOwner?.address.split("\n")[0]}
+            options={owners.map(o=>({value:o.id,label:o.address.replace(/\n/g,", ")+" · "+o.symbol}))}
+            onChange={id=>{setSelectedOwner(owners.find(o=>o.id===id));setOwnerQuery("");}}/>
+          {selectedOwner&&<div style={{whiteSpace:"pre-line"}}>{selectedOwner.address}</div>}
+          {ownerError&&<Alert type="warning" title={ownerError}/>}
+        </>}
+      <Checkbox checked={manualOwner} onChange={e=>{
+        setManualOwner(e.target.checked);setError("");setOwnerQuery("");
+      }}>Wpisz ręcznie</Checkbox>
       <Typography.Paragraph>Dodaj leki. Dla każdej serii dodaj osobną pozycję.</Typography.Paragraph>
       {warning&&<Alert type="warning" title={warning}/>}
       <div style={{maxHeight:"42vh",overflowY:"auto"}}>
