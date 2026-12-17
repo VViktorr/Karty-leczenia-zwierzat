@@ -16,7 +16,7 @@ internal sealed partial class ReactWindow
     private const string OpenSales = """
         FROM dbo.nz__Finanse f
         JOIN dbo.dok__Dokument d ON d.dok_Id=f.nzf_IdDokumentAuto
-        JOIN dbo.adr_Historia a ON a.adrh_Id=d.dok_PlatnikAdreshId
+        LEFT JOIN dbo.adr_Historia a ON a.adrh_Id=d.dok_PlatnikAdreshId
         WHERE f.nzf_Typ=39 AND f.nzf_Podtyp=1 AND f.nzf_Wartosc>0
           AND d.dok_NrPelny LIKE N'FS %' AND d.dok_PlatnikId>0
           AND d.dok_Waluta='PLN'
@@ -31,20 +31,29 @@ internal sealed partial class ReactWindow
             await using var db = new SqlConnection(options.BuildConnectionString());
             await db.OpenAsync(token);
             using var cmd = new SqlCommand("""
-                SELECT TOP (101) d.dok_PlatnikId,
-                    MAX(COALESCE(NULLIF(a.adrh_NazwaPelna,''), a.adrh_Nazwa,''))
-
+                SELECT k.kh_Id, n.ShortName, k.kh_Symbol
+                FROM dbo.kh__Kontrahent k
+                LEFT JOIN dbo.adr__Ewid a ON a.adr_IdObiektu=k.kh_Id AND a.adr_TypAdresu=1
+                CROSS APPLY (VALUES (COALESCE(NULLIF(LTRIM(RTRIM(a.adr_Nazwa)),N''),
+                    NULLIF(LTRIM(RTRIM(a.adr_NazwaPelna)),N''),k.kh_Symbol,N''))) n(ShortName)
+                WHERE (@q=N'' OR CHARINDEX(@q,n.ShortName)>0 OR CHARINDEX(@q,k.kh_Symbol)>0
+                       OR CHARINDEX(@q,a.adr_Adres)>0 OR CHARINDEX(@q,a.adr_Miejscowosc)>0
+                       OR EXISTS (SELECT 1 FROM dbo.dok__Dokument doc
+                           WHERE doc.dok_PlatnikId=k.kh_Id AND doc.dok_NrPelny LIKE N'FS %'
+                             AND CHARINDEX(@q,doc.dok_NrPelny)>0))
+                  AND (@onlyOpen=0 OR EXISTS (SELECT 1
                 """ + OpenSales + """
-                AND (@q='' OR CHARINDEX(@q,a.adrh_NazwaPelna)>0 OR CHARINDEX(@q,a.adrh_Nazwa)>0
-                     OR CHARINDEX(@q,d.dok_NrPelny)>0 OR CHARINDEX(@q,a.adrh_Adres)>0)
-                GROUP BY d.dok_PlatnikId ORDER BY 2,1
+                    AND d.dok_PlatnikId=k.kh_Id))
+                ORDER BY n.ShortName,k.kh_Id
+                OPTION (RECOMPILE)
                 """, db);
+            cmd.Parameters.Add("@onlyOpen",SqlDbType.Bit).Value=Flag(root,"onlyOpen");
             cmd.Parameters.Add("@q", SqlDbType.NVarChar, 100).Value = ReadTextField(root,"query",100).Trim();
             using var reader = await cmd.ExecuteReaderAsync(token);
             var results = new List<object>();
             while (await reader.ReadAsync(token))
-                results.Add(new { id = Convert.ToInt32(reader[0]), name = Convert.ToString(reader[1]) });
-            return new { items = results.Take(100).ToArray(), more = results.Count > 100 };
+                results.Add(new { id = Convert.ToInt32(reader[0]), name = Convert.ToString(reader[1]), symbol = Convert.ToString(reader[2])?.Trim() });
+            return new { items = results };
         }
 
         int payer = Int(root,"payerId") ?? 0;

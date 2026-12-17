@@ -1,9 +1,9 @@
 import {lazy, Suspense, useEffect, useState} from "react";
-import {Alert, Button, Input, Modal, Select, Space, Spin, Table, Typography} from "antd";
+import {Alert, Button, Checkbox, Input, Modal, Select, Space, Spin, Table, Typography} from "antd";
 import {invoke} from "./bridge";
 
 const Viewer=lazy(()=>import("./ChplPdfViewer"));
-type Payer={id:number;name:string};
+type Payer={id:number;name:string;symbol:string};
 type Row={id:number;number:string;payer:string;address:string;due:string|null;original:number;remaining:number;late:boolean};
 type Report={rows:Row[];total:number;overdue:number;recipient:string|null;revision:string};
 type Output={base64?:string;name?:string;cancelled?:boolean};
@@ -13,7 +13,7 @@ const money=(value:number)=>currency.format(value);
 export default function Statements(){
   const [query,setQuery]=useState("");
   const [payers,setPayers]=useState<Payer[]>([]);
-  const [more,setMore]=useState(false);
+  const [onlyOpen,setOnlyOpen]=useState(false);
   const [payer,setPayer]=useState<number>();
   const [mode,setMode]=useState("all");
   const [revision,setRevision]=useState(0);
@@ -34,14 +34,14 @@ export default function Statements(){
           const data=await invoke<Report>("statementRows",{payerId:payer,mode},undefined,signal);
           if(!signal.aborted)setReport(data);
         }else{
-          const data=await invoke<{items:Payer[];more:boolean}>("statementPayers",{query},undefined,signal);
-          if(!signal.aborted){setPayers(data.items);setMore(data.more)}
+          const data=await invoke<{items:Payer[]}>("statementPayers",{query,onlyOpen},undefined,signal);
+          if(!signal.aborted){setPayers(data.items)}
         }
       }catch(e){if(!signal.aborted)setError(String(e))}
       finally{if(!signal.aborted)setBusy(false)}
     },payer?0:250);
     return ()=>{clearTimeout(timer);controller.abort()};
-  },[query,payer,mode,revision]);
+  },[query,onlyOpen,payer,mode,revision]);
 
   async function pdf(target:"preview"|"save"|"email"){
     if(!report?.rows.length||busy||output)return;
@@ -61,20 +61,23 @@ export default function Statements(){
     <Space orientation="vertical" size="middle" style={{width:"100%"}}>
       <Typography.Text type="secondary">Otwarte faktury sprzedaży w PLN ze wszystkich magazynów. Kwoty uwzględniają rozliczone wpłaty.</Typography.Text>
       <Space wrap>
-        <Input allowClear maxLength={100} style={{width:285}} placeholder="Płatnik, adres lub numer FS" value={query} disabled={output}
+        <Input allowClear maxLength={100} style={{width:285}} placeholder="Nazwa, symbol, adres lub numer FS" value={query} disabled={output}
           onChange={e=>{setQuery(e.target.value);setPayer(undefined);setPayers([]);setReport(undefined)}}/>
+        <Checkbox checked={onlyOpen} disabled={output} onChange={e=>{
+          setOnlyOpen(e.target.checked);setPayer(undefined);setPayers([]);setReport(undefined);
+        }}>Tylko z otwartymi fakturami</Checkbox>
         <Select<number> style={{width:340}} placeholder="Wybierz płatnika" allowClear value={payer} loading={busy} disabled={output}
-          options={payers.map(p=>({value:p.id,label:p.name+" · ID "+p.id}))}
+          options={payers.map(p=>({value:p.id,label:p.name+" · "+(p.symbol||("ID "+p.id))}))}
           onChange={id=>{setPayer(id);setReport(undefined)}}/>
         <Select style={{width:215}} value={mode} disabled={output} onChange={v=>{setMode(v);setReport(undefined)}}
           options={[{value:"all",label:"Wszystkie otwarte"},{value:"late",label:"Po terminie"},{value:"current",label:"Termin dziś lub później"}]}/>
         <Button disabled={output} loading={busy} onClick={()=>setRevision(v=>v+1)}>Odśwież</Button>
       </Space>
       {error&&<Alert type="error" showIcon title={error}/>}
-      {!payer&&!busy&&!error&&<Typography.Text>{more?"Pierwszych 100 płatników. Zawęź wyszukiwanie.":payers.length?"Wybierz płatnika, aby zobaczyć wszystkie jego faktury w wybranym zakresie.":"Brak płatników z otwartymi fakturami."}</Typography.Text>}
+      {!payer&&!busy&&!error&&<Typography.Text>{payers.length?"Liczba kontrahentów: "+payers.length+". Wybierz płatnika.":"Brak kontrahentów spełniających kryteria."}</Typography.Text>}
       {report&&!first&&<Alert type="info" title="Brak otwartych pozycji w wybranym zakresie."/>}
       {report&&first&&<>
-        <Typography.Text strong>{first.payer} · {first.address} · {report.recipient||"Uzupełnij adres w programie pocztowym"}</Typography.Text>
+        <Typography.Text strong>{payers.find(p=>p.id===payer)?.name||first.payer} · {first.address} · {report.recipient||"Uzupełnij adres w programie pocztowym"}</Typography.Text>
         <Space wrap size="large">
           <Typography.Title level={4} style={{margin:0}}>Razem {money(report.total)}</Typography.Title>
           <Typography.Text strong type={report.overdue>0?"warning":undefined}>W tym po terminie {money(report.overdue)}</Typography.Text>
