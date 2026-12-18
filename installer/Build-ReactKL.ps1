@@ -83,9 +83,66 @@ try {
     Write-Host "Przygotowano paczke SQL i ChPL: $seedZip"
     $output = Join-Path $root 'Instalatory'
     New-Item -ItemType Directory -Path $output -Force | Out-Null
-    & $Iscc "/DReleaseVersion=$Version" "/DReleaseFileVersion=$fileVersion" "/DPayloadDir=$stage" "/DCatalogSeedFile=$seedZip" "/O$output" $installerScript
-    if ($LASTEXITCODE -ne 0) { throw 'Budowanie instalatora Inno Setup nie powiodlo sie.' }
-    Write-Host "Gotowy instalator: $output\KartyLeczenia-Setup-win-x64-v$Version.exe"
+    $setupName = "KartyLeczenia-Setup-win-x64-v$Version.exe"
+    $target = Join-Path $output $setupName
+    # Keep incomplete files outside Instalatory. Retry only the resource update stage.
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $work = Join-Path $seedOutput "iscc-$attempt"
+        New-Item -ItemType Directory -Path $work -ErrorAction Stop | Out-Null
+        $compiled = Join-Path $work $setupName
+        Write-Host "Inno Setup: proba $attempt/3"
+        $resourceError = $false
+        $previousPreference = $ErrorActionPreference
+        try {
+            # Windows PowerShell wraps native stderr as non-terminating ErrorRecord objects.
+            $ErrorActionPreference = 'Continue'
+            $LASTEXITCODE = -1
+            & $Iscc "/DReleaseVersion=$Version" "/DReleaseFileVersion=$fileVersion" "/DPayloadDir=$stage" "/DCatalogSeedFile=$seedZip" "/O$work" $installerScript 2>&1 |
+                ForEach-Object {
+                    $line = [string]$_
+                    Write-Host $line
+                    if ($line -match 'EndUpdateResource|Resource update error') { $resourceError = $true }
+                }
+            $exitCode = $LASTEXITCODE
+        }
+        finally { $ErrorActionPreference = $previousPreference }
+        if ($exitCode -eq 0) {
+            if (!(Test-Path -LiteralPath $compiled -PathType Leaf) -or (Get-Item -LiteralPath $compiled).Length -eq 0) {
+                throw "ISCC nie utworzyl instalatora: $compiled"
+            }
+            break
+        }
+        if (!$resourceError -or $attempt -eq 3) {
+            throw "Budowanie instalatora Inno Setup nie powiodlo sie (kod $exitCode, proba $attempt). Sprawdz komunikat ISCC powyzej."
+        }
+        Write-Warning 'Nie udalo sie zaktualizowac zasobow EXE. Ponawiam tylko etap Inno Setup.'
+        Start-Sleep -Seconds (3 * $attempt)
+    }
+
+    # Stage on the destination volume before replacing an earlier release.
+    $pending = Join-Path $output ($setupName + "." + [Guid]::NewGuid().ToString('N') + ".tmp")
+    Copy-Item -LiteralPath $compiled -Destination $pending -ErrorAction Stop
+    for ($publishAttempt = 1; $publishAttempt -le 3; $publishAttempt++) {
+        try {
+            if ([IO.File]::Exists($target)) {
+                $backup = "$pending.bak"
+                [IO.File]::Replace($pending, $target, $backup)
+                Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+            } else {
+                [IO.File]::Move($pending, $target)
+            }
+            break
+        }
+        catch {
+            if ($publishAttempt -lt 3) { Start-Sleep -Seconds 2; continue }
+            $fallback = Join-Path $output ("KartyLeczenia-Setup-win-x64-v$Version-" + [Guid]::NewGuid().ToString('N').Substring(0,8) + ".exe")
+            try { [IO.File]::Move($pending, $fallback) }
+            catch { throw "Nie udalo sie przeniesc gotowego instalatora z $pending. $($_.Exception.Message)" }
+            Write-Warning "Nie udalo sie zastapic $target. Gotowy instalator zapisano jako: $fallback"
+            $target = $fallback
+        }
+    }
+    Write-Host "Gotowy instalator: $target"
     Write-Host 'Na serwerze instalator zostanie automatycznie opublikowany w SQL po pierwszym uruchomieniu ReactKL.'
 }
 finally {
