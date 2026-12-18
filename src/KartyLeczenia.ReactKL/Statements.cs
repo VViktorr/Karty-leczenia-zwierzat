@@ -153,10 +153,16 @@ internal sealed partial class ReactWindow
         var html=new StringBuilder($$"""
             <!doctype html><html lang="pl"><meta charset="utf-8"><style>
             body{font:10pt/1.5 'Segoe UI',sans-serif;color:#142c40}
-            h1{clear:both;padding-top:6mm;font-size:17pt}table{border-collapse:collapse;width:100%}
-            table{font-size:9pt}td:nth-child(2){overflow-wrap:anywhere;text-align:left}
-            th,td{padding:5px;border-bottom:1px solid #ccd7df;text-align:right}
-            th{background:#e7f2f6}td:first-child,th:first-child{text-align:left}
+            h1{clear:both;padding-top:6mm;font-size:17pt}
+            table{border-collapse:collapse;width:100%;table-layout:fixed;font-size:9pt;font-variant-numeric:tabular-nums}
+            th,td{box-sizing:border-box;padding:5px 4px;border-bottom:1px solid #ccd7df;text-align:right;overflow-wrap:anywhere}
+            th{background:#e7f2f6}
+            th:first-child,td:first-child{width:15%;text-align:left}
+            th:nth-child(2),td:nth-child(2){width:26%;text-align:left}
+            th:nth-child(3),td:nth-child(3){width:16%;text-align:center}
+            th:nth-child(4),td:nth-child(4){width:15%;text-align:center}
+            th:nth-child(5),td:nth-child(5),th:nth-child(6),td:nth-child(6){width:14%;padding-right:7px}
+            td:nth-child(5),td:nth-child(6){white-space:pre-wrap}
             tr,aside{break-inside:avoid}aside{text-align:right;font-size:12pt;margin-top:5mm}
             </style><body>{{logo}}<b>{{H(clinic.Name)}}</b><br>{{H(clinic.Address)}}<br>{{H(clinic.Phone)}}
             <h1>Informacja o stanie rozrachunków</h1>
