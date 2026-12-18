@@ -154,17 +154,18 @@ internal sealed partial class ReactWindow
             <!doctype html><html lang="pl"><meta charset="utf-8"><style>
             body{font:10pt/1.5 'Segoe UI',sans-serif;color:#142c40}
             h1{clear:both;padding-top:6mm;font-size:17pt}table{border-collapse:collapse;width:100%}
-            th,td{padding:6px;border-bottom:1px solid #ccd7df;text-align:right}
+            table{font-size:9pt}td:nth-child(2){overflow-wrap:anywhere;text-align:left}
+            th,td{padding:5px;border-bottom:1px solid #ccd7df;text-align:right}
             th{background:#e7f2f6}td:first-child,th:first-child{text-align:left}
             tr,aside{break-inside:avoid}aside{text-align:right;font-size:12pt;margin-top:5mm}
             </style><body>{{logo}}<b>{{H(clinic.Name)}}</b><br>{{H(clinic.Address)}}<br>{{H(clinic.Phone)}}
             <h1>Informacja o stanie rozrachunków</h1>
             <b>{{H(rows[0].Payer)}}</b><br>{{H(rows[0].Address)}}
             <p>Stan na {{today:dd.MM.yyyy}} · Należności w PLN · {{range}}</p>
-            <table><thead><tr><th>Data powstania</th><th>Dokument</th><th>Termin płatności</th><th>Pierwotnie</th><th>Pozostało</th></tr></thead><tbody>
+            <table><thead><tr><th>Data powstania</th><th>Dokument</th><th>Termin płatności</th><th>Dni spóźnienia</th><th>Pierwotnie</th><th>Pozostało</th></tr></thead><tbody>
             """);
         foreach(var x in rows)
-            html.Append($"<tr><td>{x.Created ?? "—"}</td><td>{H(x.Number)}</td><td>{x.Due ?? "—"}</td><td>{Money(x.Original)}</td><td>{Money(x.Remaining)}</td></tr>");
+            html.Append($"<tr><td>{x.Created ?? "—"}</td><td>{H(x.Number)}</td><td>{x.Due ?? "—"}</td><td>{(x.Due is null ? "—" : x.DaysLate.ToString())}</td><td>{Money(x.Original)}</td><td>{Money(x.Remaining)}</td></tr>");
         html.Append($"</tbody></table><aside><b>Razem {Money(total)} zł</b><br>W tym po terminie {Money(overdue)} zł</aside><p>Zestawienie ma charakter informacyjny. Ostatnie wpłaty mogą jeszcze nie być widoczne.</p></body></html>");
         string name=$"Rozrachunki-{payer}-{today:yyyy-MM-dd}.pdf";
         string temporary=await CardPdfService.RenderAsync(this,html.ToString(),token,false,12,false);
