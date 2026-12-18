@@ -106,10 +106,21 @@ try {
             $exitCode = $LASTEXITCODE
         }
         finally { $ErrorActionPreference = $previousPreference }
-        if ($exitCode -eq 0) {
+        if ($exitCode -eq 0 -and !$resourceError) {
             if (!(Test-Path -LiteralPath $compiled -PathType Leaf) -or (Get-Item -LiteralPath $compiled).Length -eq 0) {
                 throw "ISCC nie utworzyl instalatora: $compiled"
             }
+            # The self-contained Windows application and bundled catalogue cannot fit in a loader stub.
+            $setupBytes = (Get-Item -LiteralPath $compiled).Length
+            if ($setupBytes -lt 10MB) {
+                throw "Niekompletny instalator ($setupBytes bajtow, ponizej 10 MiB). Nie opublikowano pliku."
+            }
+            $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($compiled)
+            $actualVersion = [version]::new($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart)
+            if ($actualVersion -ne [version]$fileVersion) {
+                throw "Bledne zasoby EXE. Wersja pliku: $actualVersion, oczekiwano: $fileVersion. Nie opublikowano pliku."
+            }
+            $setupHash = (Get-FileHash -LiteralPath $compiled -Algorithm SHA256 -ErrorAction Stop).Hash
             break
         }
         if (!$resourceError -or $attempt -eq 3) {
@@ -122,6 +133,10 @@ try {
     # Stage on the destination volume before replacing an earlier release.
     $pending = Join-Path $output ($setupName + "." + [Guid]::NewGuid().ToString('N') + ".tmp")
     Copy-Item -LiteralPath $compiled -Destination $pending -ErrorAction Stop
+    if ((Get-FileHash -LiteralPath $pending -Algorithm SHA256 -ErrorAction Stop).Hash -ne $setupHash) {
+        Remove-Item -LiteralPath $pending -Force -ErrorAction SilentlyContinue
+        throw 'Blad kopiowania: rozne sumy SHA256. Nie zastapiono instalatora.'
+    }
     for ($publishAttempt = 1; $publishAttempt -le 3; $publishAttempt++) {
         try {
             if ([IO.File]::Exists($target)) {
@@ -143,6 +158,7 @@ try {
         }
     }
     Write-Host "Gotowy instalator: $target"
+    Write-Host ("Sprawdzono wersje {0}, rozmiar {1:N1} MiB, SHA256 {2}" -f $actualVersion, ($setupBytes / 1MB), $setupHash)
     Write-Host 'Na serwerze instalator zostanie automatycznie opublikowany w SQL po pierwszym uruchomieniu ReactKL.'
 }
 finally {
