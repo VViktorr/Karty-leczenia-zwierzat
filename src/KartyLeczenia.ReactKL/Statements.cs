@@ -156,9 +156,10 @@ internal sealed partial class ReactWindow
             h1{clear:both;padding-top:6mm;font-size:17pt}
             table{border-collapse:collapse;width:100%;table-layout:fixed;font-size:9pt;font-variant-numeric:tabular-nums}
             th,td{box-sizing:border-box;padding:5px 4px;border-bottom:1px solid #ccd7df;text-align:right;overflow-wrap:anywhere}
-            th{background:#e7f2f6}
-            th:first-child,td:first-child{width:15%;text-align:left}
-            th:nth-child(2),td:nth-child(2){width:26%;text-align:left}
+            th{background:#e7f2f6;line-height:1.25;vertical-align:middle;padding-block:7px}
+            thead th+th{border-left:1px solid #aebfc8}
+            th:first-child,td:first-child{width:16%;text-align:left;padding-left:8px}
+            th:nth-child(2),td:nth-child(2){width:25%;text-align:left;padding-left:12px}
             th:nth-child(3),td:nth-child(3){width:16%;text-align:center}
             th:nth-child(4),td:nth-child(4){width:15%;text-align:center}
             th:nth-child(5),td:nth-child(5),th:nth-child(6),td:nth-child(6){width:14%;padding-right:7px}
@@ -168,7 +169,7 @@ internal sealed partial class ReactWindow
             <h1>Informacja o stanie rozrachunków</h1>
             <b>{{H(rows[0].Payer)}}</b><br>{{H(rows[0].Address)}}
             <p>Stan na {{today:dd.MM.yyyy}} · Należności w PLN · {{range}}</p>
-            <table><thead><tr><th>Data powstania</th><th>Dokument</th><th>Termin płatności</th><th>Dni spóźnienia</th><th>Pierwotnie</th><th>Pozostało</th></tr></thead><tbody>
+            <table><thead><tr><th>Data<br>powstania</th><th>Dokument</th><th>Termin<br>płatności</th><th>Dni<br>spóźnienia</th><th>Kwota<br>pierwotna</th><th>Pozostało<br>do zapłaty</th></tr></thead><tbody>
             """);
         foreach(var x in rows)
             html.Append($"<tr><td>{x.Created ?? "—"}</td><td>{H(x.Number)}</td><td>{x.Due ?? "—"}</td><td>{(x.Due is null ? "—" : x.DaysLate.ToString())}</td><td>{Money(x.Original)}</td><td>{Money(x.Remaining)}</td></tr>");
