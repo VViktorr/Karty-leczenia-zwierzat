@@ -142,6 +142,23 @@ const sections: Array<{id: Section; name: string}> = [
   {id: "treatment", name: "Karta leczenia"},
   {id: "expiry", name: "Terminy ważności"}, {id: "settings", name: "Ustawienia"}
 ];
+const moduleOrderKey="kl.moduleOrder";
+function orderedModules(ids:unknown,available:typeof sections){
+  const remaining=new Map(available.map(item=>[item.id,item] as const));
+  const result:typeof sections=[];
+  if(Array.isArray(ids))for(const id of ids){
+    const item=remaining.get(id);
+    if(item){result.push(item);remaining.delete(item.id)}
+  }
+  return [...result,...remaining.values()];
+}
+function moveModule(ids:Section[],from:number,to:number){
+  if(from<0||to<0||from>=ids.length||to>=ids.length||from===to)return ids;
+  const next=ids.slice();
+  const item=next.splice(from,1)[0]!;
+  next.splice(to,0,item);
+  return next;
+}
 const sectionIcons = {
   documents: FileTextOutlined, statements: FileTextOutlined, prices: TagsOutlined, catalogue: MedicineBoxOutlined,
   treatment: BookOutlined, saved: FolderOpenOutlined, expiry: CalendarOutlined, settings: SettingOutlined
@@ -3331,7 +3348,21 @@ export default function App() {
       root.style.removeProperty("--kl-toggle-text");
     };
   },[switchStyle,segmentStyle,primary,colors,dark,tooltipStyle]);
-  const navigationSections=(isDesktop()?sections.filter(item=>item.id!=="treatment"):sections).map(item=>{
+  const availableModules=isDesktop()?sections.filter(item=>item.id!=="treatment"):sections;
+  const [moduleOrder,setModuleOrder]=useState<Section[]>(()=>{
+    let ids:unknown=[];
+    try{ids=JSON.parse(localStorage.getItem(moduleOrderKey)??"[]")}catch{}
+    return orderedModules(ids,availableModules).map(item=>item.id);
+  });
+  const [orderWarning,setOrderWarning]=useState(false);
+  const [dragModule,setDragModule]=useState<Section|null>(null);
+  const [dropModule,setDropModule]=useState<Section|null>(null);
+  function saveOrder(ids:Section[]){
+    setModuleOrder(ids);
+    try{localStorage.setItem(moduleOrderKey,JSON.stringify(ids));setOrderWarning(false)}
+    catch{setOrderWarning(true)}
+  }
+  const navigationSections=orderedModules(moduleOrder,availableModules).map(item=>{
     const Icon=sectionIcons[item.id];
     return {...item,icon:navigationIcons==="antd"?<Icon aria-hidden="true" className="navigation-icon"/>:undefined};
   });
@@ -3373,6 +3404,31 @@ export default function App() {
             options={[{value:"off",label:"Bez ikon"},{value:"antd",label:"Ant Design"}]}/>
         </label>
       </div>
+    </Card>
+    <Card size="small" title="Kolejność modułów" style={{gridColumn:"1 / -1"}}>
+      <Typography.Text type="secondary">Przeciągnij moduł lub użyj strzałek. Kolejność jest wspólna dla menu górnego i bocznego.</Typography.Text>
+      <ol style={{padding:0,margin:"10px 0",listStyle:"none",maxWidth:680}}>
+        {navigationSections.map(({id,name},index)=><li key={id} draggable
+          onDragStart={e=>{e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("text/plain",id);setDragModule(id)}}
+          onDragOver={e=>{if(dragModule){e.preventDefault();e.dataTransfer.dropEffect="move";setDropModule(id)}}}
+          onDrop={e=>{
+            e.preventDefault();
+            if(dragModule)saveOrder(moveModule(moduleOrder,moduleOrder.indexOf(dragModule),index));
+            setDragModule(null);setDropModule(null);
+          }}
+          onDragEnd={()=>{setDragModule(null);setDropModule(null)}}
+          style={{display:"flex",alignItems:"center",gap:8,padding:"5px 8px",cursor:"grab",
+            borderBottom:"1px solid #8997aa40",background:dropModule===id?"rgba(45,146,224,.18)":undefined}}>
+          <span aria-hidden="true" style={{opacity:.65,minWidth:38}}>⠿　{index+1}</span>
+          <span style={{flex:1}}>{name}</span>
+          <Button size="small" disabled={index===0} aria-label={"Przesuń wyżej — "+name}
+            onClick={()=>saveOrder(moveModule(moduleOrder,index,index-1))}>↑</Button>
+          <Button size="small" disabled={index===moduleOrder.length-1} aria-label={"Przesuń niżej — "+name}
+            onClick={()=>saveOrder(moveModule(moduleOrder,index,index+1))}>↓</Button>
+        </li>)}
+      </ol>
+      <Button onClick={()=>saveOrder(availableModules.map(item=>item.id))}>Przywróć domyślną kolejność</Button>
+      {orderWarning&&<Alert type="warning" title="Nie udało się zapisać kolejności na tym stanowisku."/>}
     </Card>
     <Card size="small" title="Przełączniki">
       <div className="appearance-fields">
