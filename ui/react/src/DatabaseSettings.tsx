@@ -1,4 +1,4 @@
-import {useEffect,useState} from "react";
+import {useEffect,useRef,useState} from "react";
 import {Alert,AutoComplete,Button,Card,Checkbox,Form,Input,Select,Space,Switch,Typography} from "antd";
 import {invoke} from "./bridge";
 import type {FormInstance} from "antd";
@@ -38,7 +38,32 @@ interface SubiektCheck {
   message:string;
 }
 interface ArchiveCheck {saved:boolean;server:string;database:string;message:string;}
-type BusyAction="load"|"discover"|"check"|"save"|null;
+interface PermissionReport {
+  server:string; database:string; login:string; user:string;
+  admin:boolean|null; owner:boolean|null; control:boolean|null; metadata:boolean|null;
+  dataReader:boolean|null; dataWriter:boolean|null;
+  count:number; readable:number; unknown:number; writable:number; examples:string[];
+}
+function SqlAccess({data:d}:{data:PermissionReport}){
+  const admin=d.admin||d.owner||d.control;
+  const uncertain=!d.count||!d.readable||d.unknown>0||d.admin===null||d.owner===null||d.control===null;
+  const level=admin?"error":d.writable||d.dataWriter?"warning":uncertain||!d.metadata?"info":"success";
+  const title=d.admin?"Administrator serwera SQL":admin?"Pełne uprawnienia do bazy":
+    d.writable?"Wykryto uprawnienia do zapisu lub zmiany struktury":
+    d.dataWriter?"Konto należy do roli db_datawriter":uncertain?"Niepełny wynik sprawdzenia":
+    "Tylko odczyt w sprawdzonym zakresie";
+  const yes=(flag:boolean|null)=>flag===null?"brak danych":flag?"tak":"nie";
+  return <Alert className="notice" type={level} showIcon title={title} description={<>
+    <div>Serwer {d.server} · Baza {d.database}</div>
+    <div>Login {d.login} · Użytkownik bazy {d.user}</div>
+    <div>sysadmin — {yes(d.admin)} · db_owner — {yes(d.owner)} · db_datareader — {yes(d.dataReader)} · db_datawriter — {yes(d.dataWriter)}</div>
+    <div>Widoczne tabele i widoki ({d.count}) · SELECT ({d.readable}) · INSERT, UPDATE, DELETE lub ALTER ({d.writable}) · nieustalone ({d.unknown})</div>
+    {d.examples.map(row=><div key={row}>{row}</div>)}
+    {!d.metadata&&<div>SQL Server może ukrywać część obiektów przed tym kontem.</div>}
+    <div>Sprawdzenie obejmuje prawa na poziomie obiektów. Nie ocenia oddzielnych praw do kolumn ani zapisu przez procedury.</div>
+  </>}/>;
+}
+type BusyAction="permissions"|"load"|"discover"|"check"|"save"|null;
 
 function ErrorNotice({message}:{message:string}) {
   return message?<Alert type="error" showIcon className="notice" title={message}/>:null;
@@ -101,9 +126,22 @@ export function SubiektDatabaseSettings({onSaved}: {onSaved: () => void}){
 
   const fromForm=():Record<string,unknown>=>({...form.getFieldsValue(true)});
 
+  const [permissions,setPermissions]=useState<PermissionReport>();
+  const formRevision=useRef(0);
+  async function checkPermissions(){
+    if(busy)return;
+    const version=formRevision.current;
+    setBusy("permissions");setPermissions(undefined);setError("");setNotice("");
+    try{
+      const data=await invoke<PermissionReport>("checkSubiektPermissions",fromForm());
+      if(version===formRevision.current)setPermissions(data);
+    }catch(e){if(version===formRevision.current)setError(e instanceof Error?e.message:String(e))}
+    finally{setBusy(null)}
+  }
+
   async function discover(){
     if(busy)return;
-    setBusy("discover");setError("");setNotice("");setChecked(false);
+    setPermissions(undefined);setBusy("discover");setError("");setNotice("");setChecked(false);
     try{
       const result=await invoke<CompanyResult>("discoverSubiektDatabases",fromForm());
       setCompanies(result.companies);
@@ -170,6 +208,7 @@ export function SubiektDatabaseSettings({onSaved}: {onSaved: () => void}){
         setChecked(false);
         if(["server","database","windowsAuthentication","userName","password","trustCertificate"]
           .some(key=>Object.hasOwn(changed,key))){
+          formRevision.current++;setPermissions(undefined);
           setGroups([]);setWarehouses([]);
           form.setFieldValue("warehouseId",null);
         }
@@ -196,7 +235,11 @@ export function SubiektDatabaseSettings({onSaved}: {onSaved: () => void}){
         <Button onClick={()=>{void test();}} loading={busy==="check"} disabled={!!busy&&busy!=="check"}>
           Sprawdź połączenie i pobierz magazyny
         </Button>
+        <Button htmlType="button" onClick={()=>void checkPermissions()} loading={busy==="permissions"} disabled={!!busy&&busy!=="permissions"}>
+          Sprawdź uprawnienia SQL
+        </Button>
       </Space>
+      {permissions&&<SqlAccess data={permissions}/>}
       <Form.Item label="Grupa leków w Subiekcie" name="drugGroup"
         rules={[{required:true,message:"Wybierz grupę leków."}]}>
         <AutoComplete placeholder="np. Leki" options={groups.map(group=>({value:group}))}

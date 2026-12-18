@@ -1057,6 +1057,8 @@ internal sealed partial class ReactWindow : Form
             var companies = await new SubiektConnectionService().DiscoverAsync(draft, token);
             return companies;
         }
+        if (action == "checkSubiektPermissions")
+            return await SubiektPermissions.CheckAsync(SubiektConnectionFrom(root),token);
         if (action == "testSubiektSettings")
         {
             var draft = SubiektConnectionFrom(root);
