@@ -86,7 +86,7 @@ internal static class PdfMail
             var message = new MapiMessage
             {
                 Subject = statement ? "Informacja o stanie rozrachunków" : "Karta leczenia zwierząt",
-                Body = statement ? "Dzień dobry,\r\n\r\nw załączeniu przesyłamy informacyjne zestawienie otwartych należności. Ostatnie wpłaty mogą jeszcze nie być widoczne w zestawieniu.\r\n\r\nZ poważaniem" : "Dzień dobry,\r\n\r\nw załączeniu karta leczenia zwierząt.",
+                Body = statement ? string.Empty : "Dzień dobry,\r\n\r\nw załączeniu karta leczenia zwierząt.",
                 RecipientCount = recipientInitialized ? 1u : 0u,
                 Recipients = recipient,
                 FileCount = 1,
