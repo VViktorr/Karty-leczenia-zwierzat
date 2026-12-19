@@ -274,7 +274,8 @@ internal sealed class CatalogueService(ConnectionSettingsStore archiveSettings)
         return (result, nonMedicines);
     }
 
-    internal void Save(CatalogueProductModel product, IReadOnlyDictionary<string, byte[]> uploads)
+    internal void Save(CatalogueProductModel product, IReadOnlyDictionary<string, byte[]> uploads,
+        SqlConnection? replacementDb = null, int[]? replaceVariantIds = null)
     {
         if (product.Symbol.Length is < 1 or > 128 || product.Name.Length is < 1 or > 1000 ||
             product.RplId.Length > 200 || product.Description.Length > 15000 ||
@@ -316,7 +317,12 @@ internal sealed class CatalogueService(ConnectionSettingsStore archiveSettings)
             if (v.Pdf.Length > 450) throw new ArgumentException("Za długa ścieżka PDF.");
         }
 
-        using var db = Open();
+        if ((replacementDb is null) != (replaceVariantIds is null) ||
+            (replaceVariantIds is not null && (creating || existingIds.Count != 0 ||
+             replaceVariantIds.Length == 0 || product.Variants.Count == 0)))
+            throw new InvalidOperationException("Nieprawidłowy tryb zastępowania wariantów.");
+        using var owned = replacementDb is null ? Open() : null;
+        var db = replacementDb ?? owned!;
         CheckImported(db);
         bool hasShortWithdrawal = CatalogueWithdrawalSql.Exists(db);
         if (!hasShortWithdrawal && product.Variants.Any(v =>
@@ -356,6 +362,29 @@ internal sealed class CatalogueService(ConnectionSettingsStore archiveSettings)
             command.Parameters.Add("@description",SqlDbType.NVarChar,-1).Value=product.Description;
             command.Parameters.Add("@rpl",SqlDbType.NVarChar,-1).Value=NullIfEmpty(product.RplId);
             command.ExecuteNonQuery();
+        }
+
+        // The revision check, removal and inserts share one serializable transaction.
+        if (replaceVariantIds is not null)
+        {
+            var current = new HashSet<int>();
+            using (var read = Command(db, """
+                SELECT id FROM dbo.catalog_variants WITH (UPDLOCK, HOLDLOCK) WHERE symbol=@symbol;
+                """, tx))
+            {
+                read.Parameters.Add("@symbol", SqlDbType.NVarChar, 128).Value = product.Symbol;
+                using var reader = read.ExecuteReader();
+                while (reader.Read()) current.Add(reader.GetInt32(0));
+            }
+            if (current.Count != replaceVariantIds.Length || !current.SetEquals(replaceVariantIds))
+                throw new InvalidOperationException("Lista wariantów uległa zmianie. Odśwież kartotekę.");
+            using var remove = Command(db, """
+                DELETE FROM dbo.catalog_variants WHERE symbol=@symbol;
+                IF @@ROWCOUNT <> @expected THROW 50005,N'Nie udało się zastąpić wszystkich wariantów.',1;
+                """, tx);
+            remove.Parameters.Add("@symbol", SqlDbType.NVarChar, 128).Value = product.Symbol;
+            remove.Parameters.Add("@expected", SqlDbType.Int).Value = current.Count;
+            remove.ExecuteNonQuery();
         }
 
         foreach (var variant in product.Variants)

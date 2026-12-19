@@ -700,7 +700,23 @@ internal sealed partial class ReactWindow : Form
             var selected = product.Variants.Select(x => x.Pdf).Distinct(StringComparer.Ordinal);
             var pdfs = selected.Where(pendingCataloguePdfs.ContainsKey)
                 .ToDictionary(x => x, x => pendingCataloguePdfs[x], StringComparer.Ordinal);
-            await Task.Run(() => catalogue.Save(product, pdfs), token);
+            if (root.TryGetProperty("replaceVariantIds", out var replace))
+            {
+                var ids = replace.Deserialize<int[]>() ?? throw new ArgumentException("Brak listy wariantów.");
+                if (ids.Length is < 1 or > 250 || ids.Any(id => id <= 0) ||
+                    ids.Distinct().Count() != ids.Length || string.IsNullOrWhiteSpace(product.Revision) ||
+                    product.Variants.Count == 0 || product.Variants.Any(v => v.Id is not null))
+                    throw new ArgumentException("Zastąpienie wymaga zapisanej kartoteki i kompletnej nowej listy wariantów.");
+                var admin = AdministratorOptions();
+                if (!await WindowsHelloConsent.VerifyAsync(this,
+                    $"zastąpienie {ids.Length} wariantów leku {product.Symbol} w katalogu SQL"))
+                    return new { saved = false };
+                await using var db = AdministratorDb(admin, "KartyLeczenia");
+                await db.OpenAsync(token);
+                await Task.Run(() => catalogue.Save(product, pdfs, db, ids), token);
+            }
+            else
+                await Task.Run(() => catalogue.Save(product, pdfs), token);
             priceCatalogueLists.Clear();
             priceLists.Clear();
             treatmentReferenceLists.Clear();

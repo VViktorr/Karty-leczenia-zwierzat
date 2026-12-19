@@ -8,7 +8,7 @@ import {useListPagination} from "./ListPagination";
 import {ListParametersMenu,useListColumnLayout} from "./ListColumnLayout";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Alert, Button, Card, Checkbox, Empty, Input, Space, Spin,
+  Alert, Button, Card, Checkbox, Empty, Input, Radio, Space, Spin,
   Tag, Typography, Tooltip, message
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
@@ -99,6 +99,8 @@ export default function CataloguePage({
   const [pdfChoices,setPdfChoices]=useState<string[]>([]);
   const [pdfName, setPdfName] = useState("");
   const [proposal, setProposal] = useState<PendingChplProposal | null>(null);
+  const [proposalMode,setProposalMode]=useState<"fill"|"overwrite"|"replace">("fill");
+  const [replacePending,setReplacePending]=useState(false);
   const [proposalVerified,setProposalVerified]=useState(false);
   const [pdfNames,setPdfNames]=useState<Record<string,string>>({});
   const [version, setVersion] = useState(0);
@@ -138,6 +140,7 @@ export default function CataloguePage({
   }, [query, version]);
 
   function loadProduct(data: CatalogueProduct) {
+    setReplacePending(false);
     setOriginal(data);
     setEditing(data);
     setVariants(data.variants.map(item => ({ ...item, key: keyForVariant(item) })));
@@ -365,6 +368,7 @@ export default function CataloguePage({
       if(!products.length) throw new Error("Nie odnaleziono produktu w ChPL.");
       const selected=products.length===1 ? 0 : -1;
       const result=products[selected] ?? {title:"",variants:[],evidence:"",warnings:[]};
+      setProposalMode("fill");
       setProposalVerified(false);
       setProposal({...result,products,selected,path,filename:filename ?? pdfLabel(path)});
     } catch(e) {
@@ -373,57 +377,73 @@ export default function CataloguePage({
   }
 
   function editProposal(index: number, field: "species" | "route" | "dose", value: string) {
+    setProposalVerified(false);
     setProposal(current => current && ({
       ...current, variants: current.variants.map((row, i) =>
         i === index ? {...row, [field]: value} : row)
     }));
   }
 
+  const completeProposal=(row:CatalogueVariant)=>Boolean(row.species.trim()&&row.route.trim()&&row.dose.trim());
+  const replacing=proposalMode==="replace";
+  const canTransfer=proposal && proposal.selected>=0 && proposal.variants.some(completeProposal) &&
+    (!replacing || (proposalVerified && proposal.variants.every(completeProposal)));
+
   function acceptProposal() {
-    if (!proposal || proposal.selected < 0) return;
-    let added=0, filled=0, skipped=0;
-    const next = [...variants];
-    for (const suggestion of proposal.variants) {
-      const species = suggestion.species.trim();
-      const route = suggestion.route.trim();
-      if (!species || !route || !suggestion.dose.trim()) { skipped++; continue; }
-      const match = next.find(row =>
-        row.species.trim().toLocaleLowerCase("pl")===species.toLocaleLowerCase("pl") &&
-        row.route.trim().toLocaleLowerCase("pl")===route.toLocaleLowerCase("pl"));
-      const origin = proposalVerified ? "Zweryfikowane przez użytkownika — " + proposal.filename : suggestion.source;
-      const source = proposal.products.length>1 ? origin+" · "+proposal.title.slice(0,70) : origin;
-      if (match) {
-        const update = {...match};
-        for (const field of ["indication","dose","tissues","milk"] as const) {
-          if (!update[field].trim() && suggestion[field]?.trim()) {
-            update[field] = suggestion[field];filled++;
-          }
-        }
-        if (!update.source.trim() && source) {update.source=source;filled++;}
-        if (!update.pdf) {update.pdf=proposal.path;filled++;}
-        const formatted = fillWithdrawal(update);
-        if (formatted.short!==update.short) filled++;
-        if (formatted.price!==update.price) filled++;
-        next[next.indexOf(match)] = formatted;
-      } else {
+    if (!proposal || !canTransfer) return;
+    const overwrite=proposalMode==="overwrite";
+    const identity=(v:CatalogueVariant)=>JSON.stringify([v.species.trim(),v.route.trim()]).toLocaleLowerCase("pl");
+    const next:UiVariant[]=replacing?[]:[...variants];
+    const valid=proposal.variants.filter(completeProposal);
+    let added=0, updated=0, ambiguous=0;
+    for (const suggestion of valid) {
+      const matches=replacing?[]:variants.filter(row=>identity(row)===identity(suggestion));
+      if(!replacing && (matches.length>1 || valid.filter(v=>identity(v)===identity(suggestion)).length>1)){
+        ambiguous++;
+        continue;
+      }
+      const match=matches[0];
+      const origin=proposalVerified ? "Zweryfikowane przez użytkownika — "+proposal.filename : suggestion.source;
+      const source=proposal.products.length>1 ? origin+" · "+proposal.title.slice(0,70) : origin;
+      if(!match){
         next.push(fillWithdrawal({...emptyVariant(),...suggestion,id:null,key:"new-"+crypto.randomUUID(),
           pdf:proposal.path,source}));
         added++;
+        continue;
+      }
+      const update={...match};
+      for(const field of ["indication","dose","tissues","milk","eggs","remarks"] as const){
+        const value=suggestion[field];
+        if(value?.trim() && (overwrite || !update[field]?.trim()))update[field]=value;
+      }
+      if((overwrite||!update.source.trim()) && source)update.source=source;
+      if(overwrite||!update.pdf)update.pdf=proposal.path;
+      if(overwrite && update.remarks!==match.remarks)update.shortFoodRestriction="";
+      if(overwrite && (update.tissues!==match.tissues || update.milk!==match.milk || update.eggs!==match.eggs)){
+        if(update.tissues!==match.tissues)update.shortTissues="";
+        if(update.milk!==match.milk)update.shortMilk="";
+        if(update.eggs!==match.eggs)update.shortEggs="";
+        update.short="";update.price="";
+      }
+      const formatted=fillWithdrawal(update);
+      if(JSON.stringify(formatted)!==JSON.stringify(match)){
+        next[next.indexOf(match)]=formatted;
+        updated++;
       }
     }
-    if (!added && !filled) {
-      void msgApi.info("Brak nowych danych do przeniesienia. Sprawdź, czy pola są już uzupełnione.");
+    const skipped=proposal.variants.length-valid.length;
+    const summary="Dodano: "+added+", zmieniono: "+updated+", niepełne: "+skipped+", niejednoznaczne: "+ambiguous+".";
+    if(!added&&!updated){
+      void msgApi.info("Brak zmian. "+summary);
       return;
     }
     suggestRplEntry(proposal.filename);
     setPdfNames(current=>({...current,[proposal.path]:proposal.filename}));
+    if(replacing)setReplacePending(Boolean(original?.variants.length));
+    setSelected([]);
     setVariants(next);
     setDirty(true);
-    void msgApi.info(
-      "Propozycje w edytorze: dodano "+added+
-      " wariantów, uzupełniono "+filled+" pustych pól, pominięto "+skipped+
-      ". Sprawdź każdą pozycję przed zapisem SQL."
-    );
+    void msgApi.info(summary+" Sprawdź warianty przed zapisem SQL.");
     setProposal(null);
   }
 
@@ -453,8 +473,20 @@ export default function CataloguePage({
     } finally { setWorking(false); }
   }
 
-  async function saveProduct() {
+  async function saveProduct(confirmed=false): Promise<void> {
     if (!editing) return;
+    if(replacePending && !variants.length){
+      setError("Nie można zastąpić wariantów pustą listą.");return;
+    }
+    if(replacePending && !confirmed){
+      Modal.confirm({
+        className:"kl-dialog-replace-variants",title:"Zastąpić wszystkie zapisane warianty?",
+        content:editing.name+" ("+editing.symbol+"). Usunięte warianty: "+original?.variants.length+". Nowe warianty: "+variants.length+". Zmiana dotyczy tylko tej kartoteki.",
+        okText:"Zastąp i zapisz w SQL",cancelText:"Anuluj",okButtonProps:{danger:true},
+        onOk:()=>saveProduct(true)
+      });
+      return;
+    }
     if(!editing.symbol.trim()||!editing.name.trim()){
       setError("Wpisz symbol i nazwę kartoteki leku.");
       return;
@@ -471,7 +503,10 @@ export default function CataloguePage({
         ...editing,
         variants: editing.nonMedicine ? [] : variants.map(({ key: _key, ...rest }) => rest)
       };
-      await invoke("saveCatalogueProduct", { product });
+      const result=await invoke<{saved:boolean}>("saveCatalogueProduct", {
+        product,...(replacePending?{replaceVariantIds:original?.variants.map(v=>v.id)}:{})
+      });
+      if(!result.saved)return;
       if (product.nonMedicine) {
         setEditing(null);
         setVariants([]);
@@ -668,6 +703,8 @@ export default function CataloguePage({
                 onClick={() => { void saveProduct(); }}>Zapisz w SQL</Button>
             </Space>
           </div>
+          {replacePending && <Alert type="warning" showIcon className="notice"
+            title={"Zapis w SQL zastąpi wszystkie dotychczasowe warianty ("+original?.variants.length+") nową listą ("+variants.length+"). Aby zrezygnować, wybierz „Cofnij zmiany”."}/>}
           <div className="catalogue-product-fields">
             <label>Symbol leku
               <Input value={editing.symbol} readOnly />
@@ -809,7 +846,7 @@ export default function CataloguePage({
       onCancel={() => setProposal(null)}
       footer={<Space>
         <Button onClick={() => setProposal(null)}>Anuluj</Button>
-        <Button type="primary" disabled={!proposal?.variants.some(row=>row.species.trim()&&row.route.trim()&&row.dose.trim())}
+        <Button type="primary" disabled={!canTransfer}
           onClick={acceptProposal}>
           Przenieś propozycje do edytora (bez zapisu SQL)
         </Button>
@@ -829,6 +866,17 @@ export default function CataloguePage({
           </label>)}
         </fieldset> : <strong>{proposal.title}</strong>}
         {proposal.selected>=0 && <Fragment key={proposal.selected}>
+        <Radio.Group aria-label="Tryb przenoszenia propozycji ChPL" value={proposalMode}
+          onChange={event=>{setProposalMode(event.target.value);setProposalVerified(false);}}>
+          <Radio value="fill">Uzupełnij tylko brakujące</Radio>
+          <Radio value="overwrite">Nadpisz istniejące i dodaj brakujące</Radio>
+          <Radio value="replace">Zastąp wszystkie warianty propozycjami z ChPL</Radio>
+        </Radio.Group>
+        <Alert className="notice" type={replacing?"warning":"info"} showIcon
+          title={replacing
+            ? "Zastąpisz całą listę w edytorze, także niezapisane zmiany. Uzupełnij wszystkie wiersze i potwierdź weryfikację ChPL. Zapis SQL wymaga osobnego potwierdzenia."
+            : (proposalMode==="fill"?"Zachowasz wypełnione pola.":"Nowe wartości zastąpią dotychczasowe. Puste pola propozycji nie usuną danych.")+
+              " Dopasowanie według gatunku i drogi podania. Powtórzone pary zostaną pominięte."}/>
         {proposal.warnings.map((warning,index) =>
           <Alert key={index} type="info" className="notice" showIcon title={warning}/>)}
         {proposal.variants.some(row=>!row.species.trim()||!row.route.trim()||!row.dose.trim()) &&
