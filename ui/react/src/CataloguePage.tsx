@@ -96,6 +96,7 @@ export default function CataloguePage({
   const [dirty, setDirty] = useState(false);
   useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
+  const [pdfChoices,setPdfChoices]=useState<string[]>([]);
   const [pdfName, setPdfName] = useState("");
   const [proposal, setProposal] = useState<PendingChplProposal | null>(null);
   const [proposalVerified,setProposalVerified]=useState(false);
@@ -328,20 +329,44 @@ export default function CataloguePage({
     } finally { setWorking(false); }
   }
 
-  async function suggestFromPdf() {
+  function pdfLabel(path:string) {
+    return pdfNames[path] ?? path.split(/[\\/]/).at(-1) ?? "ChPL.pdf";
+  }
+
+  async function suggestFromPdf(chosenPath?:string) {
     if (!editing || working) return;
     setWorking(true);
     setError("");
+    setPdfChoices([]);
     try {
-      const picked = await invoke<{cancelled:boolean;path?:string;name?:string}>(
-        "chooseCataloguePdf");
-      if (picked.cancelled || !picked.path) return;
-      const {products} = await invoke<{products:ChplProposal[]}>("analyseCataloguePdf", {path:picked.path});
+      let path=chosenPath;
+      let filename:string|undefined;
+      if (!path) {
+        const saved=original
+          ? await invoke<string[]>("savedCataloguePdfs",{symbol:original.symbol})
+          : [];
+        // Never reuse a dangling SQL reference as a staged attachment.
+        const staged=variants.filter(row=>row.pdf && pdfNames[row.pdf] &&
+          !original?.variants.some(old=>old.pdf===row.pdf)).map(row=>row.pdf);
+        const paths=saved.length ? saved : Array.from(new Set(staged));
+        if(paths.length>1){
+          setPdfChoices(paths);
+          return;
+        }
+        if(paths.length===1) path=paths[0];
+      }
+      if (!path) {
+        const picked=await invoke<{cancelled:boolean;path?:string;name?:string}>("chooseCataloguePdf");
+        if(picked.cancelled || !picked.path)return;
+        path=picked.path;
+        filename=picked.name;
+      }
+      const {products} = await invoke<{products:ChplProposal[]}>("analyseCataloguePdf", {path});
       if(!products.length) throw new Error("Nie odnaleziono produktu w ChPL.");
       const selected=products.length===1 ? 0 : -1;
       const result=products[selected] ?? {title:"",variants:[],evidence:"",warnings:[]};
       setProposalVerified(false);
-      setProposal({...result,products,selected,path:picked.path,filename:picked.name ?? "ChPL.pdf"});
+      setProposal({...result,products,selected,path,filename:filename ?? pdfLabel(path)});
     } catch(e) {
       setError(e instanceof Error?e.message:String(e));
     } finally {setWorking(false);}
@@ -765,6 +790,18 @@ export default function CataloguePage({
             render:(_value,row)=><Button size="small" loading={working}
               onClick={()=>{void openSubiektProduct(row.symbol);}}>Uzupełnij</Button>}
         ]}/>
+    </Modal>
+    <Modal title="Wybierz ChPL do analizy" open={pdfChoices.length>1}
+      onCancel={()=>setPdfChoices([])} footer={null} width={680}>
+      {pdfChoices.map(path=>{
+        const labels=Array.from(new Set([...(original?.variants??[]),...variants]
+          .filter(row=>row.pdf.toLowerCase()===path.toLowerCase())
+          .map(row=>[row.species,row.route].filter(Boolean).join(" · ")).filter(Boolean)));
+        return <Button key={path} block title={path} style={{height:"auto",whiteSpace:"normal",overflowWrap:"anywhere",marginBottom:8}}
+          onClick={()=>void suggestFromPdf(path)}>
+          <span>{pdfLabel(path)}{labels.length>0 && <><br/>{labels.join(", ")}</>}</span>
+        </Button>;
+      })}
     </Modal>
     <Modal className="kl-dialog-catalogue-proposal" open={proposal !== null}
       title={"Sprawdź odczyt ChPL — " + (proposal?.filename ?? "")}

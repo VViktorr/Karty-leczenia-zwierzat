@@ -451,6 +451,23 @@ internal sealed class CatalogueService(ConnectionSettingsStore archiveSettings)
         tx.Commit();
     }
 
+    internal string[] SavedPdfPaths(string symbol)
+    {
+        using var db = Open();
+        using var command = Command(db, """
+            SELECT DISTINCT d.path
+            FROM dbo.catalog_variants v
+            INNER JOIN dbo.catalog_documents d ON d.path=v.pdf_path
+            WHERE v.symbol=@symbol AND DATALENGTH(d.pdf)>0
+            ORDER BY d.path;
+            """);
+        command.Parameters.Add("@symbol", SqlDbType.NVarChar, 128).Value = symbol;
+        using var reader = command.ExecuteReader();
+        var paths = new List<string>();
+        while (reader.Read()) paths.Add(reader.GetString(0));
+        return paths.ToArray();
+    }
+
     internal byte[] ReadPdf(string path)
     {
         if (path.Length is < 1 or > 450) throw new ArgumentException("Nieprawidłowy dokument PDF.");

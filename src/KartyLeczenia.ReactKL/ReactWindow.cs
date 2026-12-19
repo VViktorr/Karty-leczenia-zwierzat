@@ -732,6 +732,11 @@ internal sealed partial class ReactWindow : Form
             pendingCataloguePdfs[path] = bytes;
             return new { cancelled = false, path, name = info.Name, size = info.Length };
         }
+        if (action == "savedCataloguePdfs")
+        {
+            string symbol = ReadTextField(root, "symbol", 128).Trim();
+            return await Task.Run(() => catalogue.SavedPdfPaths(symbol), token);
+        }
         if (action == "analyseCataloguePdf")
         {
             string pdfPath = ReadTextField(root, "path", 450);
