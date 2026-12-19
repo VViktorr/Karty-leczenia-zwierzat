@@ -56,30 +56,40 @@ internal sealed partial class ReactWindow
               a.adr_Miejscowosc,a.adr_NIP,a.adr_Telefon,
               {Field("a","adr_TelefonKomorkowy","adr_Komorka","adr_TelKom")},
               {Field("p","pd_TelefonKomorkowy","pd_Komorka","pd_TelKom")},
-              {Field("p","pd_EMail","pd_AdresEmail")},{Field("a","adr_EMail")}
+              {Field("p","pd_Email","pd_AdresEmail")},{Field("a","adr_EMail")},a.adr_IdObiektu
             FROM dbo.adr__Ewid a {join} WHERE a.adr_TypAdresu=8;
             """;
         StatementIssuer issuer;
+        int ownerId;
         using (var cmd = new SqlCommand(firm,db))
         using (var reader = await cmd.ExecuteReaderAsync(token))
         {
             if (!await reader.ReadAsync(token)) throw new InvalidOperationException("Brak danych podmiotu w Subiekcie GT.");
             string Get(int i) => Convert.ToString(reader[i])?.Trim() ?? "";
+            ownerId = Convert.ToInt32(reader[10]);
             issuer = new(Get(0),Get(1),(Get(2)+" "+Get(3)).Trim(),Get(4),Get(5),
                 Get(6).Length>0?Get(6):Get(7),Get(8).Length>0?Get(8):Get(9),"","");
             if (issuer.Name.Length==0 || await reader.ReadAsync(token))
                 throw new InvalidOperationException("Nie można jednoznacznie ustalić wystawcy w Subiekcie GT.");
         }
-        if (!new[]{"rb_Numer","rb_TypObiektu","rb_Podstawowy"}.All(c=>HasColumn("rb__RachBankowy",c)))
+        const string accountsTable = "rb__RachBankowy";
+        if (!new[]{"rb_Numer","rb_TypObiektu","rb_IdObiektu","rb_Podstawowy"}.All(c=>HasColumn(accountsTable,c)))
             return issuer;
-        string currency = HasColumn("rb__RachBankowy","rb_Waluta") ?
-            " AND COALESCE(NULLIF(RTRIM(CONVERT(nvarchar(20),r.rb_Waluta)),''),'PLN')='PLN'" : "";
-        string active = HasColumn("rb__RachBankowy","rb_Aktywny") ? " AND r.rb_Aktywny=1" : "";
+        string currency = HasColumn(accountsTable,"rb_IdWaluty") ? "r.rb_IdWaluty" :
+            HasColumn(accountsTable,"rb_Waluta") ? "r.rb_Waluta" : "";
+        string active = HasColumn(accountsTable,"rb_Status") ? "r.rb_Status='N'" :
+            HasColumn(accountsTable,"rb_Aktywny") ? "r.rb_Aktywny=1" : "";
+        if (currency.Length==0 || active.Length==0) return issuer;
+        string exclusions = "";
+        foreach (var column in new[]{"rb_RachunekVAT","rb_Wirtualny"})
+            if (HasColumn(accountsTable,column)) exclusions += $" AND ISNULL(r.[{column}],0)=0";
         using var bank = new SqlCommand($"""
-            SELECT TOP (2) r.rb_Numer,{Field("r","rb_NazwaBanku","rb_BankNazwa","rb_Bank")}
+            SELECT TOP (2) r.rb_Numer,{Field("r","rb_Bank","rb_NazwaBanku","rb_BankNazwa")}
             FROM dbo.rb__RachBankowy r
-            WHERE r.rb_TypObiektu=0 AND r.rb_Podstawowy=1 {currency} {active};
+            WHERE r.rb_TypObiektu=0 AND r.rb_IdObiektu=@owner AND r.rb_Podstawowy=1
+              AND {currency}='PLN' AND {active} {exclusions};
             """,db);
+        bank.Parameters.Add("@owner",SqlDbType.Int).Value=ownerId;
         using var accounts = await bank.ExecuteReaderAsync(token);
         if (!await accounts.ReadAsync(token)) return issuer;
         string number = FormatStatementAccount(Convert.ToString(accounts[0]) ?? "");
