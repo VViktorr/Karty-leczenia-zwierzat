@@ -35,7 +35,7 @@ internal sealed partial class ReactWindow
         using (var schema = new SqlCommand("""
             SELECT OBJECT_NAME(object_id)+'.'+name FROM sys.columns
             WHERE object_id IN (OBJECT_ID('dbo.adr__Ewid'), OBJECT_ID('dbo.pd__Podmiot'),
-                                OBJECT_ID('dbo.rb__RachBankowy'));
+                                OBJECT_ID('dbo.rb__RachBankowy'), OBJECT_ID('dbo.tel__Ewid'));
             """, db))
         using (var fields = await schema.ExecuteReaderAsync(token))
             while (await fields.ReadAsync(token)) columns.Add(fields.GetString(0));
@@ -51,10 +51,19 @@ internal sealed partial class ReactWindow
             return parts.Length==0 ? "N''" : "COALESCE("+string.Join(",",parts)+",N'')";
         }
         string join = hasCompany ? "LEFT JOIN dbo.pd__Podmiot p ON p.pd_Id=a.adr_IdObiektu" : "";
+        // Phone records reference the address, not the company ID used by bank accounts.
+        string mobile = new[]{"tel_IdAdresu","tel_Id","tel_Rodzaj","tel_Faks","tel_Numer","tel_Podstawowy","tel_SMS"}
+            .All(c=>HasColumn("tel__Ewid",c)) ? """
+            (SELECT TOP (1) LTRIM(RTRIM(t.tel_Numer))
+             FROM dbo.tel__Ewid t
+             WHERE t.tel_IdAdresu=a.adr_Id AND t.tel_Faks=0 AND t.tel_Rodzaj=3
+               AND NULLIF(LTRIM(RTRIM(t.tel_Numer)),N'') IS NOT NULL
+             ORDER BY t.tel_Podstawowy DESC,t.tel_SMS DESC,t.tel_Id)
+            """ : "NULL";
         string firm = $"""
             SELECT TOP (2) {Field("a","adr_NazwaPelna","adr_Nazwa")},a.adr_Adres,a.adr_Kod,
               a.adr_Miejscowosc,a.adr_NIP,a.adr_Telefon,
-              {Field("a","adr_TelefonKomorkowy","adr_Komorka","adr_TelKom")},
+              COALESCE({mobile},{Field("a","adr_TelefonKomorkowy","adr_Komorka","adr_TelKom")}),
               {Field("p","pd_TelefonKomorkowy","pd_Komorka","pd_TelKom")},
               {Field("p","pd_Email","pd_AdresEmail")},{Field("a","adr_EMail")},a.adr_IdObiektu
             FROM dbo.adr__Ewid a {join} WHERE a.adr_TypAdresu=8;
@@ -240,8 +249,19 @@ internal sealed partial class ReactWindow
         static string JoinFields(string separator,params string[] items) =>
             string.Join(separator,items.Where(x=>!string.IsNullOrWhiteSpace(x)).Distinct().Select(H));
         static string NipLine(string value) => value.Length==0 ? "" : $"<br>NIP {H(value)}";
-        string phones=JoinFields(" · ",issuer.Phone,issuer.Mobile);
-        string contact=(phones.Length>0?"<br>Tel. "+phones:"")+(issuer.Email.Length>0?"<br>"+H(issuer.Email):"");
+        static string DisplayPhone(string value,bool cell)
+        {
+            string digits = string.Concat(value.Where(char.IsAsciiDigit));
+            if (digits.Length!=9 || value.Any(c=>!char.IsAsciiDigit(c) && !" ()-".Contains(c))) return value;
+            return cell ? $"{digits[..3]} {digits[3..6]} {digits[6..]}" :
+                $"{digits[..2]} {digits[2..5]} {digits[5..7]} {digits[7..]}";
+        }
+        bool samePhone = issuer.Mobile.Length>0 &&
+            issuer.Phone.Where(char.IsAsciiDigit).SequenceEqual(issuer.Mobile.Where(char.IsAsciiDigit));
+        string phones=JoinFields(" · ",
+            issuer.Phone.Length>0 && !samePhone ? "Tel. "+DisplayPhone(issuer.Phone,false) : "",
+            issuer.Mobile.Length>0 ? "Kom. "+DisplayPhone(issuer.Mobile,true) : "");
+        string contact=(phones.Length>0?"<br>"+phones:"")+(issuer.Email.Length>0?"<br>"+H(issuer.Email):"");
         string payment=issuer.Account.Length==0
             ? "<section><strong>Rachunek do wpłat</strong><br>Prosimy użyć numeru rachunku podanego na fakturze.</section>"
             : $"<section><strong>Rachunek do wpłat</strong><div class='number'>{H(issuer.Account)}</div><div class='bank'><span>{H(issuer.Bank)}</span><span>{H(issuer.Name)}</span></div></section>";
