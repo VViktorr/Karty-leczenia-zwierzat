@@ -13,6 +13,81 @@ internal sealed partial class ReactWindow
     private sealed record Receivable(int Id, string Number, string Payer, string Address,
         string? Due, decimal Original, decimal Remaining, bool Late, string? Created, int DaysLate, bool Payable);
 
+    private sealed record StatementIssuer(string Name, string Street, string Town, string Nip,
+        string Phone, string Mobile, string Email, string Account, string Bank);
+
+    private static string FormatStatementAccount(string raw)
+    {
+        string n = string.Concat(raw.Where(c => !char.IsWhiteSpace(c) && c != '-'));
+        if (n.StartsWith("PL", StringComparison.OrdinalIgnoreCase)) n = n[2..];
+        if (n.Length != 26 || !n.All(char.IsAsciiDigit)) return "";
+        int remainder = 0;
+        foreach (char digit in n[2..] + "2521" + n[..2])
+            remainder = (remainder * 10 + digit - '0') % 97;
+        return remainder == 1 ? n[..2] + " " + string.Join(" ",
+            Enumerable.Range(0, 6).Select(i => n.Substring(2 + i * 4, 4))) : "";
+    }
+
+    private static async Task<StatementIssuer> ReadStatementIssuer(SqlConnection db, CancellationToken token)
+    {
+        // Only project known contact fields. The GT schema varies between versions.
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var schema = new SqlCommand("""
+            SELECT OBJECT_NAME(object_id)+'.'+name FROM sys.columns
+            WHERE object_id IN (OBJECT_ID('dbo.adr__Ewid'), OBJECT_ID('dbo.pd__Podmiot'),
+                                OBJECT_ID('dbo.rb__RachBankowy'));
+            """, db))
+        using (var fields = await schema.ExecuteReaderAsync(token))
+            while (await fields.ReadAsync(token)) columns.Add(fields.GetString(0));
+
+        bool HasColumn(string table, string column) => columns.Contains(table+"."+column);
+        bool hasCompany = HasColumn("pd__Podmiot","pd_Id");
+        string Field(string alias, params string[] choices)
+        {
+            string table = alias switch { "a"=>"adr__Ewid","p"=>"pd__Podmiot",_=>"rb__RachBankowy" };
+            if (alias=="p" && !hasCompany) return "N''";
+            var parts = choices.Where(c=>HasColumn(table,c))
+                .Select(c=>$"NULLIF(LTRIM(RTRIM(CONVERT(nvarchar(500),{alias}.[{c}]))),N'')").ToArray();
+            return parts.Length==0 ? "N''" : "COALESCE("+string.Join(",",parts)+",N'')";
+        }
+        string join = hasCompany ? "LEFT JOIN dbo.pd__Podmiot p ON p.pd_Id=a.adr_IdObiektu" : "";
+        string firm = $"""
+            SELECT TOP (2) {Field("a","adr_NazwaPelna","adr_Nazwa")},a.adr_Adres,a.adr_Kod,
+              a.adr_Miejscowosc,a.adr_NIP,a.adr_Telefon,
+              {Field("a","adr_TelefonKomorkowy","adr_Komorka","adr_TelKom")},
+              {Field("p","pd_TelefonKomorkowy","pd_Komorka","pd_TelKom")},
+              {Field("p","pd_EMail","pd_AdresEmail")},{Field("a","adr_EMail")}
+            FROM dbo.adr__Ewid a {join} WHERE a.adr_TypAdresu=8;
+            """;
+        StatementIssuer issuer;
+        using (var cmd = new SqlCommand(firm,db))
+        using (var reader = await cmd.ExecuteReaderAsync(token))
+        {
+            if (!await reader.ReadAsync(token)) throw new InvalidOperationException("Brak danych podmiotu w Subiekcie GT.");
+            string Get(int i) => Convert.ToString(reader[i])?.Trim() ?? "";
+            issuer = new(Get(0),Get(1),(Get(2)+" "+Get(3)).Trim(),Get(4),Get(5),
+                Get(6).Length>0?Get(6):Get(7),Get(8).Length>0?Get(8):Get(9),"","");
+            if (issuer.Name.Length==0 || await reader.ReadAsync(token))
+                throw new InvalidOperationException("Nie można jednoznacznie ustalić wystawcy w Subiekcie GT.");
+        }
+        if (!new[]{"rb_Numer","rb_TypObiektu","rb_Podstawowy"}.All(c=>HasColumn("rb__RachBankowy",c)))
+            return issuer;
+        string currency = HasColumn("rb__RachBankowy","rb_Waluta") ?
+            " AND COALESCE(NULLIF(RTRIM(CONVERT(nvarchar(20),r.rb_Waluta)),''),'PLN')='PLN'" : "";
+        string active = HasColumn("rb__RachBankowy","rb_Aktywny") ? " AND r.rb_Aktywny=1" : "";
+        using var bank = new SqlCommand($"""
+            SELECT TOP (2) r.rb_Numer,{Field("r","rb_NazwaBanku","rb_BankNazwa","rb_Bank")}
+            FROM dbo.rb__RachBankowy r
+            WHERE r.rb_TypObiektu=0 AND r.rb_Podstawowy=1 {currency} {active};
+            """,db);
+        using var accounts = await bank.ExecuteReaderAsync(token);
+        if (!await accounts.ReadAsync(token)) return issuer;
+        string number = FormatStatementAccount(Convert.ToString(accounts[0]) ?? "");
+        string name = Convert.ToString(accounts[1])?.Trim() ?? "";
+        if (number.Length==0 || await accounts.ReadAsync(token)) return issuer;
+        return issuer with {Account=number,Bank=name.Any(char.IsLetter)?name:""};
+    }
+
     private const string Balances = """
         WHERE f.nzf_TypObiektu=1
           AND f.nzf_Typ=@kind
@@ -96,6 +171,7 @@ internal sealed partial class ReactWindow
 
         int payer = Int(root,"payerId") ?? 0;
         if(payer<=0) throw new ArgumentException("Wybierz kontrahenta.");
+        string payerTown="",payerNip="";
         var rows = new List<Receivable>();
         await using (var db = new SqlConnection(options.BuildConnectionString()))
         {
@@ -104,7 +180,8 @@ internal sealed partial class ReactWindow
                 SELECT TOP (2001) f.nzf_Id,
                     COALESCE(NULLIF(LTRIM(RTRIM(f.nzf_NumerPelny)),N''),NULLIF(f.nzf_Tytulem,N''),N'Bez numeru'),
                     COALESCE(NULLIF(a.adr_NazwaPelna,''),a.adr_Nazwa,''),a.adr_Adres,
-                    f.nzf_TerminPlatnosci,f.nzf_WartoscPierwotna,f.nzf_Wartosc,f.nzf_Data,f.nzf_Typ
+                    f.nzf_TerminPlatnosci,f.nzf_WartoscPierwotna,f.nzf_Wartosc,f.nzf_Data,f.nzf_Typ,
+                    a.adr_Kod,a.adr_Miejscowosc,a.adr_NIP
 
                 FROM dbo.nz__Finanse f
                 LEFT JOIN dbo.adr__Ewid a ON a.adr_IdObiektu=f.nzf_IdObiektu AND a.adr_TypAdresu=1
@@ -119,6 +196,8 @@ internal sealed partial class ReactWindow
             while (await reader.ReadAsync(token))
             {
                 if (rows.Count >= 2000) throw new InvalidOperationException("Ponad 2000 pozycji. Zawęź zakres.");
+                payerTown=($"{reader[9]} {reader[10]}").Trim();
+                payerNip=Convert.ToString(reader[11])?.Trim() ?? "";
                 DateTime? due = reader.IsDBNull(4) ? null : reader.GetDateTime(4).Date;
                 rows.Add(new(Convert.ToInt32(reader[0]),reader.GetString(1),reader.GetString(2),
                     Convert.ToString(reader[3]) ?? "",due?.ToString("dd.MM.yyyy"),
@@ -132,7 +211,7 @@ internal sealed partial class ReactWindow
         var total = rows.Where(x=>!x.Payable).Sum(x=>x.Remaining);
         var overdue = rows.Where(x=>x.Late && !x.Payable).Sum(x=>x.Remaining);
         var revision = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-            new { today,payer,mode,kind,start,finish,status,recipient,rows })));
+            new { today,payer,mode,kind,start,finish,status,recipient,rows,payerTown,payerNip })));
         if(action=="statementRows") return new { rows,total,debt,overdue,recipient,revision };
         if(rows.Count==0 || revision!=ReadTextField(root,"revision",64))
             throw new InvalidOperationException("Rozrachunki lub adres e-mail zmieniły się. Odśwież listę.");
@@ -140,11 +219,22 @@ internal sealed partial class ReactWindow
         if(rows.Count==0) throw new InvalidOperationException("Brak otwartych należności do wydruku.");
         string target=ReadTextField(root,"target",10);
         if(target is not ("save" or "preview" or "email")) throw new ArgumentException("Nieznana operacja.");
-        var clinic=(await Task.Run(()=>clinicService.Load(),token)).Settings;
+        StatementIssuer issuer;
+        await using (var companyDb = new SqlConnection(options.BuildConnectionString()))
+        {
+            await companyDb.OpenAsync(token);
+            issuer=await ReadStatementIssuer(companyDb,token);
+        }
         static string H(string? s)=>WebUtility.HtmlEncode(s) ?? "";
         static string Money(decimal v)=>v.ToString("N2",System.Globalization.CultureInfo.GetCultureInfo("pl-PL"));
-        string logo=clinic.UseClinicStamp && clinic.ClinicStampPng is {Length:>0} png
-            ? $"<img style='float:right;max-width:48mm;max-height:23mm' src='data:image/png;base64,{Convert.ToBase64String(png)}'>" : "";
+        static string JoinFields(string separator,params string[] items) =>
+            string.Join(separator,items.Where(x=>!string.IsNullOrWhiteSpace(x)).Distinct().Select(H));
+        static string NipLine(string value) => value.Length==0 ? "" : $"<br>NIP {H(value)}";
+        string phones=JoinFields(" · ",issuer.Phone,issuer.Mobile);
+        string contact=(phones.Length>0?"<br>Tel. "+phones:"")+(issuer.Email.Length>0?"<br>"+H(issuer.Email):"");
+        string payment=issuer.Account.Length==0
+            ? "<section><strong>Rachunek do wpłat</strong><br>Prosimy użyć numeru rachunku podanego na fakturze.</section>"
+            : $"<section><strong>Rachunek do wpłat</strong><div class='number'>{H(issuer.Account)}</div><div class='bank'><span>{H(issuer.Bank)}</span><span>{H(issuer.Name)}</span></div></section>";
         string range=mode switch { "late"=>"Po terminie","today"=>"Termin dzisiaj","future"=>"Przed terminem",
             "none"=>"Bez terminu",_=>"Otwarte" };
         if(status=="partial")range+=" · Częściowo rozliczone";
@@ -153,7 +243,22 @@ internal sealed partial class ReactWindow
         var html=new StringBuilder($$"""
             <!doctype html><html lang="pl"><meta charset="utf-8"><style>
             body{font:10pt/1.5 'Segoe UI',sans-serif;color:#142c40}
-            h1{clear:both;padding-top:6mm;font-size:17pt}
+            body{print-color-adjust:exact;-webkit-print-color-adjust:exact}
+            header,.bank,aside div{display:flex;justify-content:space-between;gap:4mm}
+            header{border-bottom:1.4pt solid #09665f;padding-bottom:3mm}
+            h1{font-size:19pt;margin:0 0 1mm}header div:last-child{text-align:right}
+            header b{color:#09665f;font-size:12pt}
+            main{display:grid;grid-template-columns:50% 50%;margin:5mm 0 7mm}
+            main div{overflow-wrap:anywhere;padding-right:4mm}
+            main div+div{border-left:1px solid #cfdce3;padding:0 0 0 5mm}
+            strong{color:#09665f;text-transform:uppercase;font-size:8.5pt;letter-spacing:.4pt}
+            main b{white-space:pre-line;font-size:10.6pt}
+            section{background:#eff7f6;border-left:3pt solid #09665f;padding:3mm 5mm;margin:6mm 0}
+            .number{font-weight:bold;font-size:16pt;font-variant-numeric:tabular-nums}
+            .bank span:last-child{text-align:right}.bank span{overflow-wrap:anywhere}
+            p{font-size:9pt;color:#455e70}footer,main,header{break-inside:avoid}
+            aside div{justify-content:flex-end;font-size:10pt}aside span{min-width:36mm}
+            aside div:first-child{font-weight:bold;font-size:12pt}
             table{border-collapse:collapse;width:100%;table-layout:fixed;font-size:9pt;font-variant-numeric:tabular-nums}
             th,td{box-sizing:border-box;padding:5px 4px;border-bottom:1px solid #ccd7df;text-align:right;overflow-wrap:anywhere}
             th{background:#e7f2f6;line-height:1.25;vertical-align:middle;padding-block:7px}
@@ -165,15 +270,18 @@ internal sealed partial class ReactWindow
             th:nth-child(5),td:nth-child(5),th:nth-child(6),td:nth-child(6){width:14%;padding-right:7px}
             td:nth-child(5),td:nth-child(6){white-space:pre-wrap}
             tr,aside{break-inside:avoid}aside{text-align:right;font-size:12pt;margin-top:5mm}
-            </style><body>{{logo}}<b>{{H(clinic.Name)}}</b><br>{{H(clinic.Address)}}<br>{{H(clinic.Phone)}}
-            <h1>Informacja o stanie rozrachunków</h1>
-            <b>{{H(rows[0].Payer)}}</b><br>{{H(rows[0].Address)}}
-            <p>Stan na {{today:dd.MM.yyyy}} · Należności w PLN · {{range}}</p>
+            </style><body>
+            <header><div><h1>Informacja o stanie rozrachunków</h1>Należności w PLN · {{H(range)}}</div>
+            <div><b>{{today:dd.MM.yyyy}}</b><br>Stan na dzień</div></header>
+            <main><div><strong>Wystawca</strong><br><b>{{H(issuer.Name)}}</b><br>
+            {{JoinFields(", ",issuer.Street,issuer.Town)}}{{NipLine(issuer.Nip)}}{{contact}}</div>
+            <div><strong>Płatnik</strong><br><b>{{H(rows[0].Payer)}}</b><br>
+            {{JoinFields(", ",rows[0].Address,payerTown)}}{{NipLine(payerNip)}}</div></main>
             <table><thead><tr><th>Data<br>powstania</th><th>Dokument</th><th>Termin<br>płatności</th><th>Dni<br>spóźnienia</th><th>Kwota<br>pierwotna</th><th>Pozostało<br>do zapłaty</th></tr></thead><tbody>
             """);
         foreach(var x in rows)
             html.Append($"<tr><td>{x.Created ?? "—"}</td><td>{H(x.Number)}</td><td>{x.Due ?? "—"}</td><td>{(x.Due is null ? "—" : x.DaysLate.ToString())}</td><td>{Money(x.Original)}</td><td>{Money(x.Remaining)}</td></tr>");
-        html.Append($"</tbody></table><aside><b>Razem {Money(total)} zł</b><br>W tym po terminie {Money(overdue)} zł</aside><p>Zestawienie ma charakter informacyjny. Ostatnie wpłaty mogą jeszcze nie być widoczne.</p></body></html>");
+        html.Append($"</tbody></table><footer><aside><div>Razem do zapłaty<span>{Money(total)} zł</span></div><div>W tym po terminie<span>{Money(overdue)} zł</span></div></aside>{payment}</footer><p>Zestawienie ma charakter informacyjny. Ostatnie wpłaty mogą jeszcze nie być widoczne.</p></body></html>");
         string name=$"Rozrachunki-{payer}-{today:yyyy-MM-dd}.pdf";
         string temporary=await CardPdfService.RenderAsync(this,html.ToString(),token,false,12,false);
         try
