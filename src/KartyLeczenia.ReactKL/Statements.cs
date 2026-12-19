@@ -191,17 +191,32 @@ internal sealed partial class ReactWindow
         int payer = Int(root,"payerId") ?? 0;
         if(payer<=0) throw new ArgumentException("Wybierz kontrahenta.");
         string payerTown="",payerNip="";
+        var recentSigners = new List<string>();
         var rows = new List<Receivable>();
         await using (var db = new SqlConnection(options.BuildConnectionString()))
         {
             await db.OpenAsync(token);
             // Use the issuer printed on the linked document, never the current Windows user.
             using var probe = new SqlCommand("""
-                SELECT CASE WHEN COL_LENGTH('dbo.nz__Finanse','nzf_IdDokumentAuto') IS NOT NULL
-                             AND COL_LENGTH('dbo.dok__Dokument','dok_Wystawil') IS NOT NULL
-                            THEN 1 ELSE 0 END;
+                SELECT CASE WHEN COL_LENGTH('dbo.dok__Dokument','dok_Wystawil') IS NULL THEN 0
+                                WHEN COL_LENGTH('dbo.nz__Finanse','nzf_IdDokumentAuto') IS NULL THEN 1
+                                ELSE 2 END;
                 """, db);
-            bool canReadIssuer = Convert.ToInt32(await probe.ExecuteScalarAsync(token)) == 1;
+            int issuerSupport = Convert.ToInt32(await probe.ExecuteScalarAsync(token));
+            bool canReadIssuer = issuerSupport==2;
+            if (issuerSupport>0 && kind==39)
+            {
+                using var recent = new SqlCommand("""
+                    SELECT TOP (2000) dok_Wystawil FROM dbo.dok__Dokument
+                    WHERE dok_Typ=2 ORDER BY dok_Id DESC;
+                    """, db);
+                using var names = await recent.ExecuteReaderAsync(token);
+                while (await names.ReadAsync(token))
+                {
+                    string value = Convert.ToString(names[0])?.Trim() ?? "";
+                    if (value.Length>0) recentSigners.Add(value);
+                }
+            }
             string issuedBy = canReadIssuer ? "d.dok_Wystawil" : "N''";
             string documentJoin = canReadIssuer
                 ? "LEFT JOIN dbo.dok__Dokument d ON d.dok_Id=f.nzf_IdDokumentAuto" : "";
@@ -243,7 +258,10 @@ internal sealed partial class ReactWindow
         var overdue = rows.Where(x=>x.Late && !x.Payable).Sum(x=>x.Remaining);
         var revision = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
             new { today,payer,mode,kind,start,finish,status,recipient,rows,payerTown,payerNip })));
-        if(action=="statementRows") return new { rows,total,debt,overdue,recipient,revision };
+        var documentSigners = rows.Where(x=>!x.Payable && x.Remaining>0)
+            .Select(x=>x.IssuedBy).Where(x=>x.Length>0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var signerOptions = documentSigners.Concat(recentSigners).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if(action=="statementRows") return new { rows,total,debt,overdue,recipient,revision,signerOptions,documentSigners };
         if(rows.Count==0 || revision!=ReadTextField(root,"revision",64))
             throw new InvalidOperationException("Rozrachunki lub adres e-mail zmieniły się. Odśwież listę.");
         rows=rows.Where(x=>!x.Payable && x.Remaining>0).ToList();
@@ -277,8 +295,19 @@ internal sealed partial class ReactWindow
         string payment=issuer.Account.Length==0
             ? "<section><strong>Rachunek do wpłat</strong><br>Prosimy użyć numeru rachunku podanego na fakturze.</section>"
             : $"<section><strong>Rachunek do wpłat</strong><div class='number'>{H(issuer.Account)}</div><div class='bank'><span>{H(issuer.Bank)}</span><span>{H(issuer.Name)}</span></div></section>";
-        var signers = rows.Select(x=>x.IssuedBy).Where(x=>x.Length>0)
-            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        string[] signers = documentSigners;
+        if (root.TryGetProperty("signer", out var choice))
+        {
+            string? requested = choice.GetString();
+            if (requested == "") signers = Array.Empty<string>();
+            else if (requested is not null)
+            {
+                var person = signerOptions.FirstOrDefault(x=>string.Equals(x,requested,StringComparison.Ordinal));
+                if (person is null)
+                    throw new InvalidOperationException("Wybrany wystawca nie jest już dostępny w Subiekcie. Odśwież listę i wybierz ponownie.");
+                signers = new[] { person };
+            }
+        }
         string signatureTitle = signers.Length>1 ? "Dokumenty wystawili" : "Wystawił(a)";
         string signature = string.Join("<br>",signers.Select(H));
         string range=mode switch { "late"=>"Po terminie","today"=>"Termin dzisiaj","future"=>"Przed terminem",

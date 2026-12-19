@@ -5,7 +5,7 @@ import {invoke} from "./bridge";
 const Viewer=lazy(()=>import("./ChplPdfViewer"));
 type Payer={id:number;name:string;symbol:string;address:string;town:string;phone:string;email:string;receivable:number;payable:number};
 type Row={id:number;number:string;payer:string;address:string;due:string|null;original:number;remaining:number;late:boolean;created:string|null;daysLate:number};
-type Report={rows:Row[];total:number;debt:number;overdue:number;recipient:string|null;revision:string};
+type Report={rows:Row[];total:number;debt:number;overdue:number;recipient:string|null;revision:string;signerOptions:string[];documentSigners:string[]};
 type Output={base64?:string;name?:string;cancelled?:boolean};
 const currency=new Intl.NumberFormat("pl-PL",{style:"currency",currency:"PLN"});
 const money=(value:number)=>currency.format(value);
@@ -24,6 +24,8 @@ export default function Statements(){
   const [mode,setMode]=useState("all");
   const [revision,setRevision]=useState(0);
   const [report,setReport]=useState<Report>();
+  const [signature,setSignature]=useState<{payer:number;name:string}>();
+  const signer=signature && signature.payer===payer ? signature.name : null;
   const [busy,setBusy]=useState(false);
   const [output,setOutput]=useState(false);
   const [error,setError]=useState("");
@@ -32,6 +34,7 @@ export default function Statements(){
 
   const sales=kind===39;
   const selected=payers.find(p=>p.id===payer);
+  const signerValid=signer===null || signer==="" || !!report?.signerOptions.includes(signer);
   const balance=(p:Payer)=>sales?p.receivable:p.payable;
   const clear=()=>{setReport(undefined);setError("");setPayer(undefined);setPayers([])};
   const changeFilter=()=>{setLoading(true);setReport(undefined);setError("")};
@@ -71,10 +74,10 @@ export default function Statements(){
   },[payer,kind,mode,status,start,finish,revision,loading]);
 
   async function pdf(target:"preview"|"save"|"email"){
-    if(!sales||!report?.total||busy||loading||output)return;
+    if(!signerValid||!sales||!report?.total||busy||loading||output)return;
     setOutput(true);setError("");
     try{
-      const data=await invoke<Output>("statementPdf",{payerId:payer,kind,mode,status,start,finish,target,revision:report.revision});
+      const data=await invoke<Output>("statementPdf",{payerId:payer,kind,mode,status,start,finish,target,signer,revision:report.revision});
       if(data.base64){
         const bytes=Uint8Array.from(atob(data.base64),c=>c.charCodeAt(0));
         setPreview({url:URL.createObjectURL(new Blob([bytes],{type:"application/pdf"})),name:data.name||"Rozrachunki.pdf"});
@@ -82,7 +85,7 @@ export default function Statements(){
     }catch(e){setError(String(e))}
     finally{setOutput(false)}
   }
-  const disabled=!report?.total||busy||loading||output;
+  const disabled=!signerValid||!report?.total||busy||loading||output;
   const total=payers.reduce((sum,p)=>sum+Math.round(balance(p)*100),0)/100;
   const choose=(id:number)=>{if(!output&&payer!==id){setReport(undefined);setPayer(id)}};
   return <section style={{overflow:"auto",padding:12,flex:1,minHeight:0,minWidth:0}}>
@@ -129,6 +132,16 @@ export default function Statements(){
         {report&&<strong>Pozostało {money(sales?report.total:report.debt)}</strong>}
         {report&&sales&&<Typography.Text>Po terminie {money(report.overdue)}</Typography.Text>}
         {sales&&<>
+          {report && <label>Wystawił(a) <Select<string> aria-label="Wystawił(a)" style={{width:310}}
+            disabled={output||busy||loading} showSearch optionFilterProp="label"
+            value={signer===null?"auto":signer===""?"blank":"person:"+signer}
+            onChange={value=>setSignature(value==="auto"?undefined:{payer:selected.id,name:value==="blank"?"":value.slice(7)})}
+            options={[
+              {value:"auto",label:report.documentSigners.length===1?"Automatycznie · "+report.documentSigners[0]:"Automatycznie z dokumentów ("+report.documentSigners.length+")"},
+              {value:"blank",label:"Puste miejsce na podpis"},
+              ...report.signerOptions.map(name=>({value:"person:"+name,label:name}))
+            ]}/></label>}
+          {report&&!signerValid&&<Typography.Text type="danger">Wybierz wystawcę ponownie.</Typography.Text>}
           <Button disabled={disabled} onClick={()=>pdf("preview")}>Podgląd PDF</Button>
           <Button disabled={disabled} onClick={()=>pdf("save")}>Zapisz PDF</Button>
           <Button type="primary" disabled={disabled} onClick={()=>pdf("email")}>Przygotuj e-mail z PDF</Button>
