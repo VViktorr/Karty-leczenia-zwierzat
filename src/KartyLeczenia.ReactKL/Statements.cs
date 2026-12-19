@@ -11,7 +11,7 @@ namespace KartyLeczenia.ReactKL;
 internal sealed partial class ReactWindow
 {
     private sealed record Receivable(int Id, string Number, string Payer, string Address,
-        string? Due, decimal Original, decimal Remaining, bool Late, string? Created, int DaysLate, bool Payable);
+        string? Due, decimal Original, decimal Remaining, bool Late, string? Created, int DaysLate, bool Payable, string IssuedBy);
 
     private sealed record StatementIssuer(string Name, string Street, string Town, string Nip,
         string Phone, string Mobile, string Email, string Account, string Bank);
@@ -195,14 +195,25 @@ internal sealed partial class ReactWindow
         await using (var db = new SqlConnection(options.BuildConnectionString()))
         {
             await db.OpenAsync(token);
-            using var cmd = new SqlCommand("""
+            // Use the issuer printed on the linked document, never the current Windows user.
+            using var probe = new SqlCommand("""
+                SELECT CASE WHEN COL_LENGTH('dbo.nz__Finanse','nzf_IdDokumentAuto') IS NOT NULL
+                             AND COL_LENGTH('dbo.dok__Dokument','dok_Wystawil') IS NOT NULL
+                            THEN 1 ELSE 0 END;
+                """, db);
+            bool canReadIssuer = Convert.ToInt32(await probe.ExecuteScalarAsync(token)) == 1;
+            string issuedBy = canReadIssuer ? "d.dok_Wystawil" : "N''";
+            string documentJoin = canReadIssuer
+                ? "LEFT JOIN dbo.dok__Dokument d ON d.dok_Id=f.nzf_IdDokumentAuto" : "";
+            using var cmd = new SqlCommand($"""
                 SELECT TOP (2001) f.nzf_Id,
                     COALESCE(NULLIF(LTRIM(RTRIM(f.nzf_NumerPelny)),N''),NULLIF(f.nzf_Tytulem,N''),N'Bez numeru'),
                     COALESCE(NULLIF(a.adr_NazwaPelna,''),a.adr_Nazwa,''),a.adr_Adres,
                     f.nzf_TerminPlatnosci,f.nzf_WartoscPierwotna,f.nzf_Wartosc,f.nzf_Data,f.nzf_Typ,
-                    a.adr_Kod,a.adr_Miejscowosc,a.adr_NIP
+                    a.adr_Kod,a.adr_Miejscowosc,a.adr_NIP,{issuedBy}
 
                 FROM dbo.nz__Finanse f
+                {documentJoin}
                 LEFT JOIN dbo.adr__Ewid a ON a.adr_IdObiektu=f.nzf_IdObiektu AND a.adr_TypAdresu=1
 
                 """ + Balances + """
@@ -222,7 +233,8 @@ internal sealed partial class ReactWindow
                     Convert.ToString(reader[3]) ?? "",due?.ToString("dd.MM.yyyy"),
                     Convert.ToDecimal(reader[5]),Convert.ToDecimal(reader[6]),due < today,
                     reader.IsDBNull(7) ? null : reader.GetDateTime(7).ToString("dd.MM.yyyy"),
-                    due.HasValue ? Math.Max(0,(today-due.Value).Days) : 0,Convert.ToInt32(reader[8])==40));
+                    due.HasValue ? Math.Max(0,(today-due.Value).Days) : 0,Convert.ToInt32(reader[8])==40,
+                    Convert.ToString(reader[12])?.Trim() ?? ""));
             }
         }
         var recipient = await documents.ReadPayerEmailAsync(options,payer,token);
@@ -265,6 +277,10 @@ internal sealed partial class ReactWindow
         string payment=issuer.Account.Length==0
             ? "<section><strong>Rachunek do wpłat</strong><br>Prosimy użyć numeru rachunku podanego na fakturze.</section>"
             : $"<section><strong>Rachunek do wpłat</strong><div class='number'>{H(issuer.Account)}</div><div class='bank'><span>{H(issuer.Bank)}</span><span>{H(issuer.Name)}</span></div></section>";
+        var signers = rows.Select(x=>x.IssuedBy).Where(x=>x.Length>0)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        string signatureTitle = signers.Length>1 ? "Dokumenty wystawili" : "Wystawił(a)";
+        string signature = string.Join("<br>",signers.Select(H));
         string range=mode switch { "late"=>"Po terminie","today"=>"Termin dzisiaj","future"=>"Przed terminem",
             "none"=>"Bez terminu",_=>"Otwarte" };
         if(status=="partial")range+=" · Częściowo rozliczone";
@@ -286,6 +302,9 @@ internal sealed partial class ReactWindow
             section{background:#eff7f6;border-left:3pt solid #09665f;padding:3mm 5mm;margin:6mm 0}
             .number{font-weight:bold;font-size:16pt;font-variant-numeric:tabular-nums}
             .bank span:last-child{text-align:right}.bank span{overflow-wrap:anywhere}
+            .signature{margin-top:7mm;width:85mm;text-align:center;break-inside:avoid;overflow-wrap:anywhere}
+            .signature div{min-height:12mm;padding-top:1mm;border-bottom:1px solid #879baa}
+            .signature small{font-size:8pt;color:#455e70}
             p{font-size:9pt;color:#455e70}footer,main,header{break-inside:avoid}
             aside div{justify-content:flex-end;font-size:10pt}aside span{min-width:36mm}
             aside div:first-child{font-weight:bold;font-size:12pt}
@@ -311,7 +330,7 @@ internal sealed partial class ReactWindow
             """);
         foreach(var x in rows)
             html.Append($"<tr><td>{x.Created ?? "—"}</td><td>{H(x.Number)}</td><td>{x.Due ?? "—"}</td><td>{(x.Due is null ? "—" : x.DaysLate.ToString())}</td><td>{Money(x.Original)}</td><td>{Money(x.Remaining)}</td></tr>");
-        html.Append($"</tbody></table><footer><aside><div>Razem do zapłaty<span>{Money(total)} zł</span></div><div>W tym po terminie<span>{Money(overdue)} zł</span></div></aside>{payment}</footer><p>Zestawienie ma charakter informacyjny. Ostatnie wpłaty mogą jeszcze nie być widoczne.</p></body></html>");
+        html.Append($"</tbody></table><footer><aside><div>Razem do zapłaty<span>{Money(total)} zł</span></div><div>W tym po terminie<span>{Money(overdue)} zł</span></div></aside>{payment}</footer><p>Zestawienie ma charakter informacyjny. Ostatnie wpłaty mogą jeszcze nie być widoczne.</p><div class='signature'><b>{signatureTitle}</b><div>{signature}</div><small>Podpis osoby upoważnionej</small></div></body></html>");
         string name=$"Rozrachunki-{payer}-{today:yyyy-MM-dd}.pdf";
         string temporary=await CardPdfService.RenderAsync(this,html.ToString(),token,false,12,false);
         try
