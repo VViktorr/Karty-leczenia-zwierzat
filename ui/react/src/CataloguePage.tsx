@@ -2,7 +2,7 @@ import ExpandableTextArea from "./ExpandableTextArea";
 import {createPortal} from "react-dom";
 import Modal from "./AppModal";
 import Table from "./AppTable";
-import {Suspense, lazy} from "react";
+import {Fragment, Suspense, lazy} from "react";
 import {compactWithdrawal, isPoultry,rplEntryFromPdfName} from "./cataloguePdfMetadata";
 import {useListPagination} from "./ListPagination";
 import {ListParametersMenu,useListColumnLayout} from "./ListColumnLayout";
@@ -30,11 +30,14 @@ interface CatalogueProduct {
   revision: string; variants: CatalogueVariant[]; nonMedicine?: boolean;
 }
 interface ChplProposal {
+  title: string;
   variants: CatalogueVariant[];
   evidence: string;
   warnings: string[];
 }
 interface PendingChplProposal extends ChplProposal {
+  products: ChplProposal[];
+  selected: number;
   path: string;
   filename: string;
 }
@@ -100,6 +103,8 @@ export default function CataloguePage({
   const [version, setVersion] = useState(0);
   const lastVersion=useRef(0);
   const [missingRows,setMissingRows]=useState<SubiektProduct[]|null>(null);
+  const [missingQuery,setMissingQuery]=useState("");
+  const [missingPage,setMissingPage]=useState(1);
   const [missingOpen,setMissingOpen]=useState(false);
   const [missingBusy,setMissingBusy]=useState(false);
   const [missingTotal,setMissingTotal]=useState(0);
@@ -217,7 +222,7 @@ export default function CataloguePage({
     try{
       const data=await invoke<{items:SubiektProduct[];count:number;total:number}>(
         "missingCatalogueProducts",{refresh:true});
-      setMissingRows(data.items);setMissingTotal(data.total);setMissingOpen(true);
+      setMissingQuery("");setMissingPage(1);setMissingRows(data.items);setMissingTotal(data.total);setMissingOpen(true);
     }catch(error){setError(error instanceof Error?error.message:String(error));}
     finally{setMissingBusy(false);}
   }
@@ -331,9 +336,12 @@ export default function CataloguePage({
       const picked = await invoke<{cancelled:boolean;path?:string;name?:string}>(
         "chooseCataloguePdf");
       if (picked.cancelled || !picked.path) return;
-      const result = await invoke<ChplProposal>("analyseCataloguePdf", {path:picked.path});
+      const {products} = await invoke<{products:ChplProposal[]}>("analyseCataloguePdf", {path:picked.path});
+      if(!products.length) throw new Error("Nie odnaleziono produktu w ChPL.");
+      const selected=products.length===1 ? 0 : -1;
+      const result=products[selected] ?? {title:"",variants:[],evidence:"",warnings:[]};
       setProposalVerified(false);
-      setProposal({...result,path:picked.path,filename:picked.name ?? "ChPL.pdf"});
+      setProposal({...result,products,selected,path:picked.path,filename:picked.name ?? "ChPL.pdf"});
     } catch(e) {
       setError(e instanceof Error?e.message:String(e));
     } finally {setWorking(false);}
@@ -347,7 +355,7 @@ export default function CataloguePage({
   }
 
   function acceptProposal() {
-    if (!proposal) return;
+    if (!proposal || proposal.selected < 0) return;
     let added=0, filled=0, skipped=0;
     const next = [...variants];
     for (const suggestion of proposal.variants) {
@@ -357,7 +365,8 @@ export default function CataloguePage({
       const match = next.find(row =>
         row.species.trim().toLocaleLowerCase("pl")===species.toLocaleLowerCase("pl") &&
         row.route.trim().toLocaleLowerCase("pl")===route.toLocaleLowerCase("pl"));
-      const source = proposalVerified ? "Zweryfikowane przez użytkownika — " + proposal.filename : suggestion.source;
+      const origin = proposalVerified ? "Zweryfikowane przez użytkownika — " + proposal.filename : suggestion.source;
+      const source = proposal.products.length>1 ? origin+" · "+proposal.title.slice(0,70) : origin;
       if (match) {
         const update = {...match};
         for (const field of ["indication","dose","tissues","milk"] as const) {
@@ -559,7 +568,15 @@ export default function CataloguePage({
   const variantsLayout = useListColumnLayout("catalogue-variants", columns, false);
 
   const productsPagination=useListPagination("catalogue",list.length,20);
-  const missingPagination=useListPagination("catalogue-missing",missingRows?.length??0,20);
+  const normalizeMissing=(value:string)=>value.toLocaleLowerCase("pl").normalize("NFD")
+    .replace(/[\u0300-\u036f]/g,"").replace(/ł/g,"l").replace(/\s+/g,"");
+  const missingTerms=missingQuery.trim().split(/\s+/).map(normalizeMissing).filter(Boolean);
+  const filteredMissing=(missingRows??[]).filter(row=>{
+    if(!missingTerms.length)return true;
+    const value=[row.symbol,row.name,row.reason??""].map(normalizeMissing).join(" ");
+    return missingTerms.every(term=>value.includes(term));
+  });
+  const missingPagination=useListPagination("catalogue-missing",filteredMissing.length,20);
   const pickerPagination=useListPagination("catalogue-picker",pickerRows.length);
 
   return <>
@@ -730,8 +747,16 @@ export default function CataloguePage({
         Otwórz produkt, aby uzupełnić istniejącą kartotekę lub przygotować nową.
         Bez Twojego zatwierdzenia nic nie zapisuje się w SQL.
       </Typography.Paragraph>
+      <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:10}}>
+        <Input autoFocus allowClear aria-label="Szukaj w lekach do uzupełnienia"
+          placeholder="Szukaj po nazwie leku, symbolu Subiekta lub powodzie…"
+          value={missingQuery} onChange={event=>{setMissingQuery(event.target.value);setMissingPage(1);}}/>
+        <span role="status" style={{whiteSpace:"nowrap"}}>Wyniki {filteredMissing.length} z {missingRows?.length??0}</span>
+      </div>
       <Table<SubiektProduct> rowKey="symbol" size="small"
-        dataSource={missingRows??[]} pagination={missingPagination}
+        locale={{emptyText:missingTerms.length?"Brak leków pasujących do wyszukiwania":"Brak leków do uzupełnienia"}}
+        dataSource={filteredMissing} pagination={{...missingPagination,current:missingPage,
+          onChange:(page,size)=>setMissingPage(size===missingPagination.pageSize?page:1)}}
         scroll={{y:420}} columns={[
           {title:"Symbol Subiekta",dataIndex:"symbol",width:210,sorter:(a,b)=>a.symbol.localeCompare(b.symbol,"pl",{numeric:true})},
           {title:"Nazwa leku",dataIndex:"name",sorter:(a,b)=>a.name.localeCompare(b.name,"pl")},
@@ -756,6 +781,17 @@ export default function CataloguePage({
         <Alert className="notice" type="warning" showIcon
           title="To tylko automatyczna propozycja. Sprawdź zgodność każdej wartości z aktualną urzędową polską ChPL."
           description="Dane z dokumentów wielogatunkowych lub niejednoznacznych mogą pozostać puste."/>
+        {proposal.products.length>1 ? <fieldset style={{marginBlock:12,border:"1px solid #8886",borderRadius:8}}>
+          <legend>Wybierz produkt i moc z ChPL dla kartoteki {editing?.name}</legend>
+          {proposal.products.map((item,index)=><label key={index} style={{display:"block",padding:6,cursor:"pointer"}}>
+            <input type="radio" name="chpl-product" checked={proposal.selected===index}
+              onChange={()=>{
+                setProposalVerified(false);
+                setProposal({...proposal,...item,selected:index});
+              }}/> {item.title}
+          </label>)}
+        </fieldset> : <strong>{proposal.title}</strong>}
+        {proposal.selected>=0 && <Fragment key={proposal.selected}>
         {proposal.warnings.map((warning,index) =>
           <Alert key={index} type="info" className="notice" showIcon title={warning}/>)}
         {proposal.variants.some(row=>!row.species.trim()||!row.route.trim()||!row.dose.trim()) &&
@@ -788,6 +824,7 @@ export default function CataloguePage({
           Rozpoznane fragmenty źródłowe (do weryfikacji)
         </Typography.Title>
         <pre className="chpl-evidence">{proposal.evidence}</pre>
+        </Fragment>}
       </>}
     </Modal>
     <Modal className="kl-dialog-catalogue-pdf" open={pdfUrl !== null} title={"ChPL — " + pdfName}

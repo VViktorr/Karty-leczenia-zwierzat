@@ -744,15 +744,19 @@ internal sealed partial class ReactWindow : Form
                 try
                 {
                     File.WriteAllBytes(temp, bytes);
-                    var proposal = ChplPdfAssistant.Read(temp);
+                    var products = ChplPdfAssistant.ReadAll(temp);
                     return new
                     {
-                        variants = proposal.Variants.Select(v => v with
+                        products = products.Select(product => new
                         {
-                            Route = AdministrationRouteLegend.Abbreviate(v.Route)
-                        }).ToArray(),
-                        evidence = proposal.Evidence,
-                        warnings = proposal.Warnings
+                            title = product.Title,
+                            variants = product.Data.Variants.Select(v => v with
+                            {
+                                Route = AdministrationRouteLegend.Abbreviate(v.Route)
+                            }).ToArray(),
+                            evidence = product.Data.Evidence,
+                            warnings = product.Data.Warnings
+                        }).ToArray()
                     };
                 }
                 finally
