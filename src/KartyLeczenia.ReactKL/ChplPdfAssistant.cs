@@ -104,7 +104,7 @@ internal static class ChplPdfAssistant
     // products. Keep the entire regimen and the qualifier of the selected route.
     private const string RoutePhrase = @"(?:powolne\s+)?(?:podanie|wstrzyknięcie)\s+(?:dożylne|domięśniowe|podskórne)";
     private static readonly Regex RouteHeading = new(
-        @"^(?<first>" + RoutePhrase + @")(?:\s+(?:lub|albo)\s+(?<second>" + RoutePhrase + @"))?[.:](?:\s+|$)",
+        @"^(?<first>" + RoutePhrase + @")(?:\s+(?:lub|albo)\s+(?<second>" + RoutePhrase + @"))?(?:[.:](?:\s+|$)|[ \t]*\r?\n\s*|$)",
         DoseOptions);
 
     private static string TissueForRoute(string text, string route)
@@ -312,6 +312,12 @@ internal static class ChplPdfAssistant
         foreach (var animal in species)
         {
             string doseForAnimal = ForSpecies(dose, animal, species.Length);
+            // Keep general handling instructions in Evidence. Only remove complete
+            // known sentences, never suppress a clinical negation or the text after it.
+            doseForAnimal = Regex.Replace(doseForAnimal,
+                @"(?im)^[ \t]*(?:Korka\s+nie\s+wolno\s+przekłuwać\s+więcej\s+niż\s+\d+\s+razy|Aby\s+zapewnić\s+prawidłowe\s+dawkowanie,\s+należy\s+jak\s+najdokładniej\s+określić\s+masę\s+ciała\s+zwierzęcia)\.(?=\s|$)",
+                "").Trim();
+            doseForAnimal = Regex.Replace(doseForAnimal, @"(?<=\.)\s*\n[ \t]*\d{1,3}\s*\z", "");
             string indicationForAnimal = ForSpecies(indications, animal, species.Length);
             string withdrawalForAnimal = ForSpecies(withdrawal, animal, species.Length);
             var routes = Routes.Where(r => Has(doseForAnimal, r.Pattern)).Select(r => r.Route).ToArray();
