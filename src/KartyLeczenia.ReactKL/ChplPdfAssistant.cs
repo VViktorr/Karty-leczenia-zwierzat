@@ -32,9 +32,9 @@ internal static class ChplPdfAssistant
 
     private static readonly (string Route, string Pattern)[] Routes =
     [
-        ("dożylna", @"\b(dożyln\w*|intravenous|i\.v\.)\b"),
-        ("domięśniowa", @"\b(domięśniow\w*|intramuscular|i\.m\.)\b"),
-        ("podskórna", @"\b(podskórn\w*|subcutaneous|s\.c\.)\b"),
+        ("dożylna", @"\b(dożyln\w*|intravenous)\b|\b(?:i\.v\b\.?|(?-i:IV)\b)"),
+        ("domięśniowa", @"\b(domięśniow\w*|intramuscular)\b|\b(?:i\.m\b\.?|(?-i:IM)\b)"),
+        ("podskórna", @"\b(podskórn\w*|subcutaneous)\b|\b(?:s\.c\b\.?|(?-i:SC)\b)"),
         ("doustna", @"\b(doustn\w*|oralnie|per os)\b"),
         ("dowymieniowa", @"\b(dowymieniow\w*|dosutkow\w*|intramammary)\b"),
         ("na skórę", @"\b(naskórn\w*|na skórę|spot.on|pour.on)\b")
@@ -101,6 +101,77 @@ internal static class ChplPdfAssistant
         var after = text[(match.Index + match.Length)..];
         var nextLabel = Regex.Match(after, @"(?im)^\s*(?:Bydło|Cielęta|Krowy|Świnie|Prosięta|Lochy|Owce|Jagnięta|Kozy|Koźlęta|Konie|Klacze|Psy|Koty|Kury|Kurczęta|Indyki)\s*[:\-–]\s*");
         return Clean(nextLabel.Success ? after[..nextLabel.Index] : after);
+    }
+
+    // Keep source wording. A conversion in parentheses is part of the same dose.
+    private const RegexOptions DoseOptions = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+    private const string Amount = @"(?<![\d.,])\d+(?:[.,]\d+)?\s*(?:mg|[µμu]g|mcg|g|ml|j\.?\s*m\.?|IU|tablet\w*|kapsuł\w*|dawk\w*)(?!\w)";
+    private const string Conversion = @"\(\s*(?:t\.?\s*j\.?|czyli|co odpowiada|odpowiednik)\s*[^()]{0,180}\)";
+    private const string Intro = @"(?:pojedyncze\s+|jednorazowe\s+)?(?:(?:wstrzyknięcie|iniekcja|podanie|podawać|podać|droga podania|drogą)\s*(?::\s*)?)?";
+    private const string LinkToDose = @"\s*(?:[:–—-]\s*)?(?:(?:w\s+dawce|dawka|podawać|podać)\s*(?::\s*)?)?";
+
+    internal static Dictionary<string, string> SplitRouteDoses(string text, string[] routes)
+    {
+        var empty = new Dictionary<string, string>();
+        if (routes.Length < 2 || text.Length > 20000 ||
+            Has(text, @"\b(?:nie|nigdy|zakaz|wyłącznie|tylko|przeciwwskazan\w*|zamiast|następnie|odpowiednio|kolejno|zależnie|zależności|alternatywnie)\b"))
+            return empty;
+
+        var hits = Routes.SelectMany(r => Regex.Matches(text, r.Pattern, DoseOptions)
+            .Cast<Match>().Select(m => (Route: r.Route, Start: m.Index, End: m.Index + m.Length)))
+            .OrderBy(x => x.Start).ToArray();
+        if (hits.Length != routes.Length || hits.Select(x => x.Route).Distinct().Count() != routes.Length)
+            return empty;
+
+        static bool OneDose(string value)
+        {
+            var conversions = Regex.Matches(value, Conversion, DoseOptions);
+            if (conversions.Count > 1 || (conversions.Count == 1 &&
+                Regex.Matches(conversions[0].Value, Amount, DoseOptions).Count != 1)) return false;
+            var plain = Regex.Replace(value, Conversion, " ", DoseOptions);
+            return Regex.Matches(plain, Amount, DoseOptions).Count == 1 &&
+                !Has(plain, @"\d\s*(?:[-–—/]|lub|albo|do)\s*\d|\b(?:lub|albo|oraz)\s+\d");
+        }
+
+        // All route mentions must form one uninterrupted list of alternatives.
+        bool alternatives = true;
+        for (int i = 1; i < hits.Length; i++)
+        {
+            string gap = text[hits[i - 1].End..hits[i].Start].Trim();
+            if (!(i < hits.Length - 1 && gap == ",") && !Has(gap, @"^(?:lub|albo|/)$"))
+                alternatives = false;
+        }
+        string before = text[..hits[0].Start].TrimStart();
+        string after = text[hits[^1].End..];
+        if (alternatives && OneDose(text) &&
+            ((Has(before, "^" + Intro + "$") && Has(after, "^" + LinkToDose + Amount)) ||
+             (Has(before, @"^(?:dawka\s*:?\s*)?" + Amount) &&
+              Has(before, @"(?:kg|masy ciała|m\.c\.|podawać|podać|wstrzyknąć|drogą)\s*$") &&
+              Has(after, @"^\s*[.]?\s*$"))))
+            return routes.ToDictionary(route => route, _ => text);
+
+        // Separate instructions require explicit boundaries, a complete dose per
+        // route and no unassigned introduction or extra sentence.
+        if (!Has(before, @"^(?:[-•–]\s*)?" + Intro + "$")) return empty;
+        var result = new Dictionary<string, string>();
+        for (int i = 0; i < hits.Length; i++)
+        {
+            int start = i == 0 ? 0 : hits[i].Start;
+            int end = i + 1 == hits.Length ? text.Length : hits[i + 1].Start;
+            if (i + 1 < hits.Length)
+            {
+                var boundary = Regex.Match(text[hits[i].End..end], @"(?:[;.]\s+|;\s*|\r?\n\s*)(?:[-•–]\s*)?$");
+                if (!boundary.Success) return empty;
+                end = hits[i].End + boundary.Index;
+            }
+            string block = text[start..end].Trim();
+            if (!Has(text[hits[i].End..end], "^" + LinkToDose + Amount) ||
+                !OneDose(block) || Regex.IsMatch(block, @"[.]\s+\p{Lu}") ||
+                Has(block, @";|\b(?:obie|obu|wszystkich|każdej)\b"))
+                return empty;
+            result.Add(hits[i].Route, block);
+        }
+        return result;
     }
 
     private static string ExtractWithdrawal(string text, bool milk)
@@ -215,17 +286,21 @@ internal static class ChplPdfAssistant
             string withdrawalForAnimal = ForSpecies(withdrawal, animal, species.Length);
             var routes = Routes.Where(r => Has(doseForAnimal, r.Pattern)).Select(r => r.Route).ToArray();
 
+            var byRoute = SplitRouteDoses(doseForAnimal, routes);
             if (routes.Length == 0)
             {
                 warnings.Add($"{animal}: nie rozpoznano drogi podania. Wymagana ręczna weryfikacja.");
                 routes = [""];
             }
+            else if (routes.Length > 1 && byRoute.Count == 0)
+            {
+                warnings.Add($"{animal}: nie można jednoznacznie przypisać dawek do dróg podania. Sprawdź fragment źródłowy i uzupełnij dawki ręcznie.");
+            }
             else if (routes.Length > 1)
             {
-                // A common section may contain different doses for each route.
-                // Never assign the complete mixed dosing text to all routes.
-                warnings.Add($"{animal}: rozpoznano kilka dróg podania. Dawki dla poszczególnych dróg trzeba rozdzielić ręcznie.");
-                doseForAnimal = "";
+                warnings.Add(byRoute.Values.Distinct().Count() == 1
+                    ? $"{animal}: jedna dawka dla alternatywnych dróg podania. Wybierz właściwą drogę i sprawdź zapis w ChPL."
+                    : $"{animal}: rozdzielono dawkowanie według dróg podania. Sprawdź każdą propozycję w ChPL.");
             }
             if (string.IsNullOrWhiteSpace(doseForAnimal))
                 warnings.Add($"{animal}: brak jednoznacznego dawkowania dla tego gatunku.");
@@ -237,7 +312,7 @@ internal static class ChplPdfAssistant
                     Species: animal,
                     Indication: indicationForAnimal,
                     Route: route,
-                    Dose: doseForAnimal,
+                    Dose: routes.Length > 1 ? byRoute.GetValueOrDefault(route, "") : doseForAnimal,
                     Tissues: ExtractWithdrawal(withdrawalForAnimal, false),
                     Milk: milk,
                     Source: leaflet ? "Propozycja z ulotki – wymaga weryfikacji z ChPL"
