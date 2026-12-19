@@ -83,24 +83,44 @@ internal static class ChplPdfAssistant
 
         // Multi-species documents: associate data only when a species has an
         // explicit own heading/label. Do not apply whole-page doses to all.
-        string label = species switch
+        const string animal = @"(?:Bydło|Cielęta|Krowy|Świnie|Świnia|Prosięta|Lochy|Owce|Jagnięta|Kozy|Koźlęta|Konie|Koń|Klacze|Psy|Pies|Koty|Kot|Kury|Kurczęta|Indyki)";
+        var headers = Regex.Matches(text, @"(?im)^[ \t]*(?:Tylko[ \t]+)?(?<names>" + animal +
+            @"(?:(?:[ \t]*,[ \t]*|[ \t]+(?:i|oraz)[ \t]+)" + animal +
+            @")*)[ \t]*(?:[:–-][ \t]*|(?=\r?$))");
+        var pattern = Species.First(x => x.Name == species).Pattern;
+        var blocks = new List<string>();
+        for (int i = 0; i < headers.Count; i++)
         {
-            "Bydło" => "Bydło|Cielęta|Krowy",
-            "Świnie" => "Świnie|Prosięta|Lochy",
-            "Owce" => "Owce|Jagnięta",
-            "Kozy" => "Kozy|Koźlęta",
-            "Konie" => "Konie|Klacze",
-            "Psy" => "Psy",
-            "Koty" => "Koty",
-            "Kury" => "Kury|Kurczęta",
-            "Indyki" => "Indyki",
-            _ => Regex.Escape(species)
-        };
-        var match = Regex.Match(text, @"(?im)^\s*(?:" + label + @")\s*[:\-–]\s*");
-        if (!match.Success) return "";
-        var after = text[(match.Index + match.Length)..];
-        var nextLabel = Regex.Match(after, @"(?im)^\s*(?:Bydło|Cielęta|Krowy|Świnie|Prosięta|Lochy|Owce|Jagnięta|Kozy|Koźlęta|Konie|Klacze|Psy|Koty|Kury|Kurczęta|Indyki)\s*[:\-–]\s*");
-        return Clean(nextLabel.Success ? after[..nextLabel.Index] : after);
+            var h = headers[i];
+            if (!Has(h.Groups["names"].Value, pattern)) continue;
+            int end = i + 1 < headers.Count ? headers[i + 1].Index : text.Length;
+            string block = Clean(text[(h.Index + h.Length)..end]);
+            if (block.Length > 0) blocks.Add(block);
+        }
+        return string.Join("\n", blocks);
+    }
+
+    // Route-only headings followed by one complete regimen, including combination
+    // products. Keep the entire regimen and the qualifier of the selected route.
+    private const string RoutePhrase = @"(?:powolne\s+)?(?:podanie|wstrzyknięcie)\s+(?:dożylne|domięśniowe|podskórne)";
+    private static readonly Regex RouteHeading = new(
+        @"^(?<first>" + RoutePhrase + @")(?:\s+(?:lub|albo)\s+(?<second>" + RoutePhrase + @"))?[.:](?:\s+|$)",
+        DoseOptions);
+
+    private static string TissueForRoute(string text, string route)
+    {
+        var entries = Regex.Matches(text, @"(?im)^[ \t]*(?:Tkanki jadalne|Tkanki|Mięso i podroby|Mięso)[ \t]*[:–-][ \t]*(?<value>[^\r\n]*)");
+        if (entries.Count == 0) return "";
+        var values = new List<string>();
+        foreach (Match entry in entries)
+        {
+            string value = Clean(entry.Groups["value"].Value);
+            var qualifiers = Routes.Where(r => Has(value, r.Pattern)).ToArray();
+            if (qualifiers.Length == 0)
+                return entries.Count == 1 ? ExtractWithdrawal(text, false) : "";
+            if (qualifiers.Any(r => r.Route == route)) values.Add(value);
+        }
+        return values.Count == 1 ? values[0] : "";
     }
 
     // Keep source wording. A conversion in parentheses is part of the same dose.
@@ -122,6 +142,16 @@ internal static class ChplPdfAssistant
             .OrderBy(x => x.Start).ToArray();
         if (hits.Length != routes.Length || hits.Select(x => x.Route).Distinct().Count() != routes.Length)
             return empty;
+
+        var heading = RouteHeading.Match(text);
+        if (heading.Success && heading.Groups["second"].Success)
+        {
+            string regimen = text[heading.Length..].Trim();
+            if (Has(regimen, Amount) && !Has(regimen, @"\bodpowiednio\b"))
+                return hits.ToDictionary(h => h.Route, h =>
+                    (h.Start < heading.Groups["second"].Index ? heading.Groups["first"].Value :
+                    heading.Groups["second"].Value) + ".\n" + regimen);
+        }
 
         static bool OneDose(string value)
         {
@@ -286,6 +316,12 @@ internal static class ChplPdfAssistant
             string withdrawalForAnimal = ForSpecies(withdrawal, animal, species.Length);
             var routes = Routes.Where(r => Has(doseForAnimal, r.Pattern)).Select(r => r.Route).ToArray();
 
+            var routeHeading = RouteHeading.Match(doseForAnimal);
+            if (routeHeading.Success && !Has(doseForAnimal[routeHeading.Length..], Amount))
+            {
+                warnings.Add($"{animal}: rozpoznano drogę podania bez odrębnej dawki. Sprawdź wspólny fragment źródłowy i wpisz dawkowanie.");
+                doseForAnimal = "";
+            }
             var byRoute = SplitRouteDoses(doseForAnimal, routes);
             if (routes.Length == 0)
             {
@@ -298,25 +334,37 @@ internal static class ChplPdfAssistant
             }
             else if (routes.Length > 1)
             {
-                warnings.Add(byRoute.Values.Distinct().Count() == 1
+                warnings.Add(routeHeading.Success || byRoute.Values.Distinct().Count() == 1
                     ? $"{animal}: jedna dawka dla alternatywnych dróg podania. Wybierz właściwą drogę i sprawdź zapis w ChPL."
                     : $"{animal}: rozdzielono dawkowanie według dróg podania. Sprawdź każdą propozycję w ChPL.");
             }
-            if (string.IsNullOrWhiteSpace(doseForAnimal))
+            if (!routeHeading.Success && string.IsNullOrWhiteSpace(doseForAnimal))
                 warnings.Add($"{animal}: brak jednoznacznego dawkowania dla tego gatunku.");
             string milk = ExtractWithdrawal(withdrawalForAnimal, true);
+            if (milk.Length == 0)
+            {
+                var restriction = Regex.Match(withdrawalForAnimal,
+                    @"(?im)^[ \t]*(?:Produkt|Preparat)(?:\s+leczniczy(?:\s+weterynaryjny)?)?\s+nie\s*dopuszczon\w*\s+do\s+stosowania\s+u\s+zwierząt[^.]{0,120}\bmleko\b[^.]{0,120}\bludzi\.(?:\s+Nie\s+stosować\s+u\s+samic\s+ciężarnych[^.]{1,280}\.)?");
+                if (restriction.Success)
+                    milk = Regex.Replace(restriction.Value.Trim(), @"\s+", " ");
+            }
             if (milk.Length == 0 && Has(withdrawalForAnimal, @"(?m)^[ \t]*Mleko[ \t]*:"))
                 warnings.Add($"{animal}: sprawdź pełny zapis karencji dla mleka w rozpoznanym fragmencie.");
             foreach (string route in routes)
+            {
+                string tissues = TissueForRoute(withdrawalForAnimal, route);
+                if (tissues.Length == 0 && Has(withdrawalForAnimal, @"\b(?:Tkanki|Mięso)\b"))
+                    warnings.Add($"{animal} ({route}): sprawdź karencję dla tej drogi podania.");
                 result.Add(new CatalogueVariantModel(
                     Species: animal,
                     Indication: indicationForAnimal,
                     Route: route,
                     Dose: routes.Length > 1 ? byRoute.GetValueOrDefault(route, "") : doseForAnimal,
-                    Tissues: ExtractWithdrawal(withdrawalForAnimal, false),
+                    Tissues: tissues,
                     Milk: milk,
                     Source: leaflet ? "Propozycja z ulotki – wymaga weryfikacji z ChPL"
                         : "Propozycja automatyczna z ChPL – wymaga weryfikacji"));
+            }
         }
 
         // Display full evidence to the operator, including extraction failures.
