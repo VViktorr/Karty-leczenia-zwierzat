@@ -127,7 +127,14 @@ internal sealed partial class ReactWindow
                   OR c.name LIKE '%[_]KSeFNumer' OR c.name LIKE '%[_]KSeFNr'
                   OR c.name LIKE '%[_]NumerFakturyKSeF'
                   OR (t.name LIKE '%KSeF%' AND (c.name LIKE '%[_]Numer' OR c.name LIKE '%[_]Nr')))
-             AND HAS_PERMS_BY_NAME('dbo.'+QUOTENAME(t.name),'OBJECT','SELECT')=1
+             AND HAS_PERMS_BY_NAME('dbo.'+QUOTENAME(t.name),'OBJECT','SELECT')=1;
+
+            SELECT COL_LENGTH('dbo.nz__Finanse','nzf_IdNumerKSeF'),
+                   CASE WHEN HAS_PERMS_BY_NAME('dbo.dok__Dokument','OBJECT','SELECT')=1
+                        THEN COL_LENGTH('dbo.dok__Dokument','dok_NumerKSeFId') END
+            WHERE HAS_PERMS_BY_NAME('dbo.ksef_NumerKSeF','OBJECT','SELECT')=1
+              AND COL_LENGTH('dbo.ksef_NumerKSeF','ksefnr_Id') IS NOT NULL
+              AND COL_LENGTH('dbo.ksef_NumerKSeF','ksefnr_NumerKSeF') IS NOT NULL;
             """,db);
         using var reader = await cmd.ExecuteReaderAsync(token);
         var sources = new List<string>();
@@ -143,6 +150,19 @@ internal sealed partial class ReactWindow
                 string key=table=="dok__Dokument" ? "[dok_Id]" : Quote(reader.GetString(2));
                 sources.Add($"SELECT CONVERT(nvarchar(128),k.{column}) COLLATE DATABASE_DEFAULT AS nr FROM dbo.{Quote(table)} k WHERE k.{key}=f.nzf_IdDokumentAuto");
             }
+        }
+        // Newer GT versions can store only a reference to the invoice number.
+        // Do not follow the collective payment or corrected invoice references.
+        if (await reader.NextResultAsync(token) && await reader.ReadAsync(token))
+        {
+            const string numberSql = """
+                SELECT CONVERT(nvarchar(128),n.ksefnr_NumerKSeF) COLLATE DATABASE_DEFAULT AS nr
+                FROM dbo.ksef_NumerKSeF n
+                """;
+            if (!reader.IsDBNull(0))
+                sources.Add(numberSql + " WHERE n.ksefnr_Id=f.nzf_IdNumerKSeF");
+            if (!reader.IsDBNull(1))
+                sources.Add(numberSql + " JOIN dbo.dok__Dokument doc ON doc.dok_NumerKSeFId=n.ksefnr_Id WHERE doc.dok_Id=f.nzf_IdDokumentAuto");
         }
         if (sources.Count==0) return "N''";
         // Never pick an arbitrary number if related records disagree.
