@@ -11,7 +11,7 @@ namespace KartyLeczenia.ReactKL;
 internal sealed partial class ReactWindow
 {
     private sealed record Receivable(int Id, string Number, string Payer, string Address,
-        string? Due, decimal Original, decimal Remaining, bool Late, string? Created, int DaysLate, bool Payable, string IssuedBy);
+        string? Due, decimal Original, decimal Remaining, bool Late, string? Created, int DaysLate, bool Payable, string IssuedBy, string Ksef);
 
     private sealed record StatementIssuer(string Name, string Street, string Town, string Nip,
         string Phone, string Mobile, string Email, string Account, string Bank);
@@ -107,6 +107,55 @@ internal sealed partial class ReactWindow
         return issuer with {Account=number,Bank=name.Any(char.IsLetter)?name:""};
     }
 
+    // Resolve only the invoice's own number. Scalar lookups cannot duplicate financial rows.
+    private static async Task<string> StatementKsefSql(SqlConnection db, CancellationToken token)
+    {
+        using var cmd = new SqlCommand("""
+            SELECT t.name AS TableName, c.name AS NumberColumn, link.name AS DocumentKey
+            FROM sys.tables t
+            JOIN sys.columns c ON c.object_id=t.object_id
+            LEFT JOIN sys.columns link ON link.object_id=t.object_id
+             AND t.name NOT IN ('dok__Dokument','nz__Finanse')
+             AND (EXISTS (SELECT 1 FROM sys.foreign_key_columns fk
+                          WHERE fk.parent_object_id=t.object_id AND fk.parent_column_id=link.column_id
+                            AND fk.referenced_object_id=OBJECT_ID('dbo.dok__Dokument')
+                            AND COL_NAME(fk.referenced_object_id,fk.referenced_column_id)='dok_Id')
+                  OR link.name LIKE '%[_]IdDokumentu' OR link.name LIKE '%[_]IdDokumentAuto')
+            WHERE t.schema_id=SCHEMA_ID('dbo') AND c.system_type_id IN (167,175,231,239)
+             AND (t.name IN ('dok__Dokument','nz__Finanse') OR link.name IS NOT NULL)
+             AND (c.name LIKE '%[_]NumerKSeF' OR c.name LIKE '%[_]NrKSeF'
+                  OR c.name LIKE '%[_]KSeFNumer' OR c.name LIKE '%[_]KSeFNr'
+                  OR c.name LIKE '%[_]NumerFakturyKSeF'
+                  OR (t.name LIKE '%KSeF%' AND (c.name LIKE '%[_]Numer' OR c.name LIKE '%[_]Nr')))
+             AND HAS_PERMS_BY_NAME('dbo.'+QUOTENAME(t.name),'OBJECT','SELECT')=1
+            """,db);
+        using var reader = await cmd.ExecuteReaderAsync(token);
+        var sources = new List<string>();
+        static string Quote(string name) => "[" + name.Replace("]", "]]") + "]";
+        while (await reader.ReadAsync(token))
+        {
+            string table=reader.GetString(0);
+            string column=Quote(reader.GetString(1));
+            if (table=="nz__Finanse")
+                sources.Add($"SELECT CONVERT(nvarchar(128),f.{column}) COLLATE DATABASE_DEFAULT AS nr");
+            else if (table=="dok__Dokument" || !reader.IsDBNull(2))
+            {
+                string key=table=="dok__Dokument" ? "[dok_Id]" : Quote(reader.GetString(2));
+                sources.Add($"SELECT CONVERT(nvarchar(128),k.{column}) COLLATE DATABASE_DEFAULT AS nr FROM dbo.{Quote(table)} k WHERE k.{key}=f.nzf_IdDokumentAuto");
+            }
+        }
+        if (sources.Count==0) return "N''";
+        // Never pick an arbitrary number if related records disagree.
+        string union=string.Join(" UNION ALL ",sources);
+        return $"""
+            (SELECT CASE WHEN COUNT(DISTINCT kv.nr)=1 THEN MAX(kv.nr) END
+             FROM ({union}) numbers
+             CROSS APPLY (VALUES (LTRIM(RTRIM(CONVERT(nvarchar(128),numbers.nr))))) kv(nr)
+             WHERE LEN(kv.nr) BETWEEN 32 AND 40 AND kv.nr LIKE '__________-________-%-__'
+               AND kv.nr COLLATE Latin1_General_BIN2 NOT LIKE '%[^0-9A-Za-z-]%')
+            """;
+    }
+
     private const string Balances = """
         WHERE f.nzf_TypObiektu=1
           AND f.nzf_Typ=@kind
@@ -198,13 +247,13 @@ internal sealed partial class ReactWindow
             await db.OpenAsync(token);
             // Use the issuer printed on the linked document, never the current Windows user.
             using var probe = new SqlCommand("""
-                SELECT CASE WHEN COL_LENGTH('dbo.dok__Dokument','dok_Wystawil') IS NULL THEN 0
-                                WHEN COL_LENGTH('dbo.nz__Finanse','nzf_IdDokumentAuto') IS NULL THEN 1
-                                ELSE 2 END;
+                SELECT (CASE WHEN COL_LENGTH('dbo.dok__Dokument','dok_Wystawil') IS NULL THEN 0 ELSE 1 END)
+                     + (CASE WHEN COL_LENGTH('dbo.nz__Finanse','nzf_IdDokumentAuto') IS NULL THEN 0 ELSE 2 END);
                 """, db);
-            int issuerSupport = Convert.ToInt32(await probe.ExecuteScalarAsync(token));
-            bool canReadIssuer = issuerSupport==2;
-            if (issuerSupport>0 && kind==39)
+            int documentFields = Convert.ToInt32(await probe.ExecuteScalarAsync(token));
+            bool canReadIssuer = documentFields==3;
+            string ksef = documentFields>=2 && kind==39 ? await StatementKsefSql(db,token) : "N''";
+            if ((documentFields & 1)!=0 && kind==39)
             {
                 using var recent = new SqlCommand("""
                     SELECT TOP (2000) dok_Wystawil FROM dbo.dok__Dokument
@@ -225,7 +274,7 @@ internal sealed partial class ReactWindow
                     COALESCE(NULLIF(LTRIM(RTRIM(f.nzf_NumerPelny)),N''),NULLIF(f.nzf_Tytulem,N''),N'Bez numeru'),
                     COALESCE(NULLIF(a.adr_NazwaPelna,''),a.adr_Nazwa,''),a.adr_Adres,
                     f.nzf_TerminPlatnosci,f.nzf_WartoscPierwotna,f.nzf_Wartosc,f.nzf_Data,f.nzf_Typ,
-                    a.adr_Kod,a.adr_Miejscowosc,a.adr_NIP,{issuedBy}
+                    a.adr_Kod,a.adr_Miejscowosc,a.adr_NIP,{issuedBy},{ksef}
 
                 FROM dbo.nz__Finanse f
                 {documentJoin}
@@ -249,7 +298,7 @@ internal sealed partial class ReactWindow
                     Convert.ToDecimal(reader[5]),Convert.ToDecimal(reader[6]),due < today,
                     reader.IsDBNull(7) ? null : reader.GetDateTime(7).ToString("dd.MM.yyyy"),
                     due.HasValue ? Math.Max(0,(today-due.Value).Days) : 0,Convert.ToInt32(reader[8])==40,
-                    Convert.ToString(reader[12])?.Trim() ?? ""));
+                    Convert.ToString(reader[12])?.Trim() ?? "", Convert.ToString(reader[13])?.Trim() ?? ""));
             }
         }
         var recipient = await documents.ReadPayerEmailAsync(options,payer,token);
@@ -347,7 +396,11 @@ internal sealed partial class ReactWindow
             th:nth-child(4),td:nth-child(4){width:15%;text-align:center}
             th:nth-child(5),td:nth-child(5),th:nth-child(6),td:nth-child(6){width:14%;padding-right:7px}
             td:nth-child(5),td:nth-child(6){white-space:pre-wrap}
-            tr,aside{break-inside:avoid}aside{text-align:right;font-size:12pt;margin-top:5mm}
+            tbody,tr,aside{break-inside:avoid;page-break-inside:avoid}
+            tr.has-ksef td{border-bottom:0;padding-bottom:1px}
+            tr.has-ksef{break-after:avoid}
+            tr.ksef td{width:auto;text-align:left;white-space:nowrap;overflow-wrap:normal;color:#455e70;font-size:8.5pt;padding:0 8px 5px}
+            aside{text-align:right;font-size:12pt;margin-top:5mm}
             </style><body>
             <header><div><h1>Informacja o stanie rozrachunków</h1>Należności w PLN · {{H(range)}}</div>
             <div><b>{{today:dd.MM.yyyy}}</b><br>Stan na dzień</div></header>
@@ -355,11 +408,17 @@ internal sealed partial class ReactWindow
             {{JoinFields(", ",issuer.Street,issuer.Town)}}{{NipLine(issuer.Nip)}}{{contact}}</div>
             <div><strong>Płatnik</strong><br><b>{{H(rows[0].Payer)}}</b><br>
             {{JoinFields(", ",rows[0].Address,payerTown)}}{{NipLine(payerNip)}}</div></main>
-            <table><thead><tr><th>Data<br>powstania</th><th>Dokument</th><th>Termin<br>płatności</th><th>Dni<br>spóźnienia</th><th>Kwota<br>pierwotna</th><th>Pozostało<br>do zapłaty</th></tr></thead><tbody>
+            <table><thead><tr><th>Data<br>powstania</th><th>Dokument</th><th>Termin<br>płatności</th><th>Dni<br>spóźnienia</th><th>Kwota<br>pierwotna</th><th>Pozostało<br>do zapłaty</th></tr></thead>
             """);
         foreach(var x in rows)
-            html.Append($"<tr><td>{x.Created ?? "—"}</td><td>{H(x.Number)}</td><td>{x.Due ?? "—"}</td><td>{(x.Due is null ? "—" : x.DaysLate.ToString())}</td><td>{Money(x.Original)}</td><td>{Money(x.Remaining)}</td></tr>");
-        html.Append($"</tbody></table><footer><aside><div>Razem do zapłaty<span>{Money(total)} zł</span></div><div>W tym po terminie<span>{Money(overdue)} zł</span></div></aside>{payment}</footer><p>Zestawienie ma charakter informacyjny. Ostatnie wpłaty mogą jeszcze nie być widoczne.</p><div class='signature'><b>{signatureTitle}</b><div>{signature}</div><small>Podpis osoby upoważnionej</small></div></body></html>");
+        {
+            string css=x.Ksef.Length>0?" class='has-ksef'":"";
+            html.Append($"<tbody><tr{css}><td>{x.Created ?? "—"}</td><td><b>{H(x.Number)}</b></td><td>{x.Due ?? "—"}</td><td>{(x.Due is null ? "—" : x.DaysLate.ToString())}</td><td>{Money(x.Original)}</td><td>{Money(x.Remaining)}</td></tr>");
+            if (x.Ksef.Length>0)
+                html.Append($"<tr class='ksef'><td colspan='6'>KSeF: {H(x.Ksef)}</td></tr>");
+            html.Append("</tbody>");
+        }
+        html.Append($"</table><footer><aside><div>Razem do zapłaty<span>{Money(total)} zł</span></div><div>W tym po terminie<span>{Money(overdue)} zł</span></div></aside>{payment}</footer><p>Zestawienie ma charakter informacyjny. Ostatnie wpłaty mogą jeszcze nie być widoczne.</p><div class='signature'><b>{signatureTitle}</b><div>{signature}</div><small>Podpis osoby upoważnionej</small></div></body></html>");
         string name=$"Rozrachunki-{payer}-{today:yyyy-MM-dd}.pdf";
         string temporary=await CardPdfService.RenderAsync(this,html.ToString(),token,false,12,false);
         try
