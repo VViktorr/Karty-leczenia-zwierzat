@@ -64,7 +64,7 @@ export function normalizePriceSettings(input:Partial<PricePrintOptions>|null):Pr
 const html=(value:unknown)=>String(value??"").replace(/[&<>"']/g,ch=>({
   "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
 }[ch]??ch));
-const safeFont=(value:string)=>JSON.stringify((value||"Arial").replace(/[;{}\r\n]/g,"").slice(0,100))+", sans-serif";
+const safeFont=(value:string)=>JSON.stringify((value||"Arial").replace(/[;{}<>\r\n]/g,"").slice(0,100))+", sans-serif";
 const numeric=(value:number)=>Number.isFinite(value)?String(value):"10";
 const money=(value:number|null)=>value===null?"":new Intl.NumberFormat("pl-PL",{
   minimumFractionDigits:2,maximumFractionDigits:2
@@ -79,20 +79,32 @@ function headingCss(settings:PricePrintOptions,index:number) {
   return `font-family:${safeFont(settings.pageFontNames[index]||settings.font)};font-size:${numeric(settings.pageFontSizes[index]||10)}pt;`;
 }
 
+function visibleColumns(settings:PricePrintOptions){
+  return [settings.number,true,settings.batch,settings.price,settings.withdrawal];
+}
+
+// Values matching the previous default follow the new one. Keep individual overrides.
+function changeBaseStyle(old:PricePrintOptions,key:"size"|"fontWeight",value:number):PricePrintOptions{
+  const follow=(n:number)=>n===old[key]?value:n;
+  return key==="size"
+    ? {...old,size:value,columnSizes:old.columnSizes.map(follow),pageFontSizes:old.pageFontSizes.map(follow)}
+    : {...old,fontWeight:value,columnWeights:old.columnWeights.map(follow)};
+}
+
 /** Build one printable, paginated document from the ALREADY LOADED rows. No SQL. */
 export function pricePrintHtml(
   rows:PricePrintRow[], settings:PricePrintOptions, heading:string
 ):string {
-  const visible=[settings.number,true,settings.batch,settings.price,settings.withdrawal];
+  const visible=visibleColumns(settings);
   const indexes=visible.flatMap((enabled,index)=>enabled?[index]:[]);
   const widths=indexes.map(i=>settings.widths[i]??20);
   const sum=widths.reduce((a,b)=>a+b,0)||1;
   const cols=indexes.map((i,j)=>`<col style="width:${100*widths[j]/sum}%">`).join("");
-  const colHeaders=indexes.map(i=>`<th style="${columnCss(settings,0)}">${html(i===3?heading:priceColumns[i])}</th>`).join("");
-  const title=`<h2 class="price-title" style="${headingCss(settings,0)}">Cennik leków</h2>
-    <p class="price-date" style="${headingCss(settings,1)}">${html(new Intl.DateTimeFormat("pl-PL").format(new Date()))}</p>`;
-  const legend=`<p class="price-legend" style="${headingCss(settings,2)}"><strong>Drogi podania</strong> · ${html(priceRouteLegend)}</p>`;
-  const td=(i:number,value:unknown)=>`<td style="${columnCss(settings,i+1)}">${html(value).replace(/\n/g,"<br>")}</td>`;
+  const colHeaders=indexes.map(i=>`<th style="${html(columnCss(settings,0))}">${html(i===3?heading:priceColumns[i])}</th>`).join("");
+  const title=`<h2 class="price-title" style="${html(headingCss(settings,0))}">Cennik leków</h2>
+    <p class="price-date" style="${html(headingCss(settings,1))}">${html(new Intl.DateTimeFormat("pl-PL").format(new Date()))}</p>`;
+  const legend=`<p class="price-legend" style="${html(headingCss(settings,2))}"><strong>Drogi podania</strong> · ${html(priceRouteLegend)}</p>`;
+  const td=(i:number,value:unknown)=>`<td style="${html(columnCss(settings,i+1))}">${html(value).replace(/\n/g,"<br>")}</td>`;
   const tbody=rows.map((row,index)=>{
     const values=[index+1,row.name,row.latestBatch,money(row.gross),
       withdrawalText(row,settings)];
@@ -209,6 +221,8 @@ export function PricePrintSettingsPanel({
 }){
   const [form,setForm]=useState<PricePrintOptions>(()=>normalizePriceSettings(initial));
   const [activeCol,setActiveCol]=useState(0);
+  const visible=visibleColumns(form);
+  const totalWidth=form.widths.reduce((sum,w,i)=>visible[i]?sum+w:sum,0);
   const [activePage,setActivePage]=useState(0);
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState("");
@@ -256,13 +270,14 @@ export function PricePrintSettingsPanel({
             options={fontOpts.filter(v=>v.value).concat(
               fonts.includes(form.font)?[]:[{label:form.font,value:form.font}])}
             style={{width:160}}/></label>
-          <label>Rozmiar (pt) <InputNumber min={6} max={48} value={form.size}
-            onChange={v=>set("size",v??10)}/></label>
+          <label>Rozmiar (pt) <InputNumber precision={0} min={6} max={48} value={form.size}
+            onChange={v=>setForm(old=>changeBaseStyle(old,"size",v??10))}/></label>
           <label>Grubość <Select value={form.fontWeight}
-            onChange={v=>set("fontWeight",v)}
+            onChange={v=>setForm(old=>changeBaseStyle(old,"fontWeight",v))}
             options={[400,500,600,700,800,900].map(v=>({label:String(v),value:v}))}
             style={{width:90}}/></label>
         </Space>
+        <div><Typography.Text type="secondary">Zmiana rozmiaru lub grubości obejmuje pola z poprzednią wartością ogólną. Pozostałe zachowują własne ustawienia.</Typography.Text></div>
         <Divider titlePlacement="start">Napisy na stronie</Divider>
         <Space wrap>
           <Select value={activePage} onChange={setActivePage} style={{width:190}}
@@ -271,7 +286,7 @@ export function PricePrintSettingsPanel({
           <Select value={form.pageFontNames[activePage]||""}
             onChange={v=>arraySet("pageFontNames",activePage,v)}
             options={availableFonts(form.pageFontNames[activePage])} style={{width:170}}/>
-          <label>Rozmiar (pt) <InputNumber min={6} max={48}
+          <label>Rozmiar (pt) <InputNumber precision={0} min={6} max={48}
             value={form.pageFontSizes[activePage]}
             onChange={v=>arraySet("pageFontSizes",activePage,v??10)}/></label>
         </Space>
@@ -299,7 +314,7 @@ export function PricePrintSettingsPanel({
           <Select value={form.columnFonts[activeCol]||""}
             onChange={v=>arraySet("columnFonts",activeCol,v)}
             options={availableFonts(form.columnFonts[activeCol])} style={{width:175}}/>
-          <label>Rozmiar (pt) <InputNumber min={6} max={48}
+          <label>Rozmiar (pt) <InputNumber precision={0} min={6} max={48}
             value={form.columnSizes[activeCol]}
             onChange={v=>arraySet("columnSizes",activeCol,v??10)}/></label>
           <Select value={form.columnWeights[activeCol]}
@@ -310,9 +325,11 @@ export function PricePrintSettingsPanel({
             onChange={v=>arraySet("columnAlignments",activeCol,v)}
             options={[{label:"Do lewej",value:"left"},{label:"Do środka",value:"center"},
               {label:"Do prawej",value:"right"}]} style={{width:130}}/>
-          {activeCol>0&&<label>Szerokość <InputNumber min={1} max={100}
+          {activeCol>0&&<label>Szerokość (proporcja) <InputNumber precision={0} min={1} max={100}
             value={form.widths[activeCol-1]}
-            onChange={v=>arraySet("widths",activeCol-1,v??1)}/></label>}
+            onChange={v=>arraySet("widths",activeCol-1,v??1)}/> {visible[activeCol-1]
+              ? (100*form.widths[activeCol-1]/totalWidth).toLocaleString("pl-PL",{maximumFractionDigits:1})+"% tabeli"
+              : "Kolumna ukryta"}</label>}
         </Space>
       </Card>
       <Card size="small" title="Legenda oraz zapis karencji" style={{marginTop:10}}>
