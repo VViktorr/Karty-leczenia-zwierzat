@@ -172,9 +172,9 @@ internal sealed partial class ReactWindow : Form
                     "Karty Leczenia", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            // This is the original WinForms three-way choice. Never ask on a
-            // shutdown/update initiated by Windows or when no SQL archive is configured.
+            // Only the archive server prompts for a backup. Clients still run pending updates below.
             if (!closeAfterVerifiedBackup && !closingForUpdate && e.CloseReason == CloseReason.UserClosing &&
+                ReactInstallUpdates.IsServer &&
                 archive.Load().Options is not null)
             {
                 var answer = MessageBox.Show(this,
