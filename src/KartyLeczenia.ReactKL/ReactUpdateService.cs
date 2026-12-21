@@ -73,7 +73,8 @@ internal sealed class ReactUpdateService(ConnectionSettingsStore store)
         }
     }
 
-    internal async Task<string> Download(ReactUpdateInfo release, CancellationToken token)
+    internal async Task<string> Download(ReactUpdateInfo release, CancellationToken token,
+        Action<int> progress)
     {
         if (!ReactReleaseVersion.TryParse(release.Version,out var advertised)||
             !IsNewer(release.Version, ReactInstallUpdates.InstalledVersion))
@@ -90,7 +91,7 @@ internal sealed class ReactUpdateService(ConnectionSettingsStore store)
             using var db=Connection();
             await db.OpenAsync(token);
             using var query=new SqlCommand("""
-                SELECT installer FROM dbo.program_update
+                SELECT CONVERT(bigint,DATALENGTH(installer)), installer FROM dbo.program_update
                 WHERE id=1 AND release_id=@release AND sha256=@hash;
                 """,db){CommandTimeout=300};
             query.Parameters.Add("@release",SqlDbType.UniqueIdentifier).Value=release.ReleaseId;
@@ -99,13 +100,15 @@ internal sealed class ReactUpdateService(ConnectionSettingsStore store)
                 CommandBehavior.SequentialAccess|CommandBehavior.SingleRow,token);
             if(!await reader.ReadAsync(token))
                 throw new InvalidOperationException("Opublikowano nowszy instalator. Sprawdź aktualizację ponownie.");
-            await using(var source=reader.GetStream(0))
+            long length=reader.GetInt64(0);
+            await using(var source=reader.GetStream(1))
             await using(var target=new FileStream(installer,FileMode.CreateNew,FileAccess.Write,
                 FileShare.None,81920,useAsync:true))
             {
-                await source.CopyToAsync(target,token);
+                await CopyInstaller(source,target,length,progress,token);
                 await target.FlushAsync(token);
             }
+            progress(-1);
             byte[] digest;
             await using(var file=File.OpenRead(installer))
                 digest=await SHA256.HashDataAsync(file,token);
@@ -133,6 +136,23 @@ internal sealed class ReactUpdateService(ConnectionSettingsStore store)
             if(!valid) DeleteDownloadFolder(folder);
         }
     }
+    internal static async Task CopyInstaller(Stream source, Stream target, long length,
+        Action<int> progress, CancellationToken token)
+    {
+        if (length<=0) throw new InvalidDataException("Pusty instalator.");
+        var buffer=new byte[81920];
+        long received=0;
+        int previous=-1, count;
+        while((count=await source.ReadAsync(buffer.AsMemory(),token))!=0)
+        {
+            await target.WriteAsync(buffer.AsMemory(0,count),token);
+            received+=count;
+            int percent=(int)(100L*received/length);
+            if(percent!=previous) progress(previous=percent);
+        }
+        if(received!=length) throw new InvalidDataException("Niepełny plik instalatora.");
+    }
+
     internal static void DeleteDownloadFolder(string folder)
     {
         try { Directory.Delete(folder, recursive: true); }
@@ -140,7 +160,7 @@ internal sealed class ReactUpdateService(ConnectionSettingsStore store)
         { CrashLog.Write("ReactUpdate.Cleanup", ex); }
     }
 
-    internal static void Start(string file)
+    internal static void Start(string file, bool restart)
     {
         if (!File.Exists(file) || !file.EndsWith(".exe",StringComparison.OrdinalIgnoreCase))
             throw new FileNotFoundException("Brak zweryfikowanego instalatora aktualizacji.",file);
@@ -149,7 +169,8 @@ internal sealed class ReactUpdateService(ConnectionSettingsStore store)
             using var process = Process.Start(new ProcessStartInfo(file)
             {
                 UseShellExecute = true,
-                Verb = "runas",
+                // Let Inno request UAC itself so runasoriginaluser retains the client token.
+                Arguments = "/SILENT /NORESTART /LOG /KLUPDATE=" + (restart ? "now" : "exit"),
                 WorkingDirectory = Path.GetDirectoryName(file)!
             }) ?? throw new InvalidOperationException("Windows nie uruchomił instalatora aktualizacji.");
         }

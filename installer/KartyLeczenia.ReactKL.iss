@@ -34,6 +34,7 @@ Compression=lzma2
 SolidCompression=yes
 CloseApplications=yes
 RestartApplications=no
+SetupMutex=KartyLeczenia.ReactKL.Setup
 WizardStyle=modern
 
 [Languages]
@@ -85,7 +86,8 @@ Name: "{commonprograms}\Karty Leczenia\Odinstaluj Karty Leczenia"; Filename: "{u
 Name: "{commondesktop}\Karty Leczenia"; Filename: "{app}\KartyLeczenia.ReactKL.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\KartyLeczenia.ReactKL.exe"; Description: "Uruchom Karty Leczenia"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\KartyLeczenia.ReactKL.exe"; Parameters: "--after-install"; Description: "Uruchom Karty Leczenia"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\KartyLeczenia.ReactKL.exe"; Parameters: "--after-install"; Flags: nowait runasoriginaluser; Check: RestartUpdatedClient
 
 [Code]
 const
@@ -109,6 +111,11 @@ var
 function ExistingArchiveConfiguration: Boolean;
 begin
   Result := FileExists(AddBackslash(WizardDirValue) + 'archive-installation.ini');
+end;
+
+function RestartUpdatedClient: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:KLUPDATE|}') = 'now');
 end;
 
 function PreviousInstallationRole: String;
@@ -363,6 +370,12 @@ var
 begin
   Result := '';
 
+  if (ExpandConstant('{param:KLUPDATE|}') <> '') and
+     ((PreviousInstallationRole <> 'client') or ShouldWriteArchiveConfiguration) then
+  begin
+    Result := 'Aktualizacja wymaga istniejącej konfiguracji stanowiska. Uruchom instalator ręcznie.';
+    Exit;
+  end;
   try
     ExtractTemporaryFile('Configure-SharedArchive.ps1');
     if NeedsServerConfiguration then

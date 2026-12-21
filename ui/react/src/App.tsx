@@ -3002,7 +3002,9 @@ interface UpdateRelease {
   newer:boolean;publishedAtUtc:string;
 }
 interface UpdateResult {release:UpdateRelease|null;currentVersion:string;}
+type UpdateMode="exit"|"ask"|"manual";
 interface InstallUpdateStatus {
+  updateMode:UpdateMode; updateText:string; atExit:boolean;
   installed:boolean; isServer:boolean; pending:boolean; installedVersion:string;
   server:string; publicationError:string|null;
 }
@@ -3013,8 +3015,22 @@ function UpdatePanel(){
   const [notice,setNotice]=useState("");
   const [status,setStatus]=useState<InstallUpdateStatus|null>(null);
   useEffect(()=>{
-    void invoke<InstallUpdateStatus>("getUpdateStatus").then(setStatus).catch(()=>{});
+    let active=true;
+    const refresh=()=>void invoke<InstallUpdateStatus>("getUpdateStatus")
+      .then(value=>{if(active)setStatus(value);}).catch(()=>{});
+    refresh();
+    const timer=window.setInterval(()=>{if(!document.hidden)refresh();},3000);
+    return ()=>{active=false;window.clearInterval(timer);};
   },[]);
+  async function changeMode(mode:UpdateMode){
+    setBusy(true);setError("");setNotice("");
+    try{
+      await invoke("setUpdateMode",{mode});
+      setStatus(await invoke<InstallUpdateStatus>("getUpdateStatus"));
+      setNotice("Zapisano tryb aktualizacji dla tego użytkownika.");
+    }catch(e){setError(e instanceof Error?e.message:String(e));}
+    finally{setBusy(false);}
+  }
   async function publish(){
     setBusy(true);setError("");setNotice("");
     try{
@@ -3047,10 +3063,25 @@ function UpdatePanel(){
   return <Card className="settings-card">
     <Typography.Title level={4}>Aktualizacje ReactKL z SQL Server</Typography.Title>
     <Typography.Paragraph type="secondary">
-      Ten sam mechanizm co poprzednio: instalator trafia do SQL na komputerze serwera,
-      a stanowiska sprawdzają aktualizacje przy uruchomieniu. Numer wersji jest wpisywany ręcznie.
+      Serwer publikuje instalator w SQL. Na stanowisku możesz wybrać termin instalacji.
     </Typography.Paragraph>
     <ErrorNotice error={error}/>
+    {status?.installed && !status.isServer && <Space orientation="vertical" style={{marginBottom:16}}>
+      <Typography.Text strong>Aktualizacje na tym stanowisku</Typography.Text>
+      <Select<UpdateMode> aria-label="Tryb aktualizacji" style={{width:345,maxWidth:"100%"}}
+        disabled={busy} value={status.updateMode??"exit"} onChange={mode=>void changeMode(mode)}
+        options={[{value:"exit",label:"Przy zamykaniu programu (domyślnie)"},
+          {value:"ask",label:"Zapytaj przy uruchomieniu"},
+          {value:"manual",label:"Tylko ręcznie"}]}/>
+      <Typography.Text type="secondary">{status.updateMode==="manual"
+        ? "Sprawdzaj dostępne wersje przyciskiem poniżej."
+        : status.updateMode==="ask" ? "Przed pobraniem wybierzesz termin instalacji."
+        : "Program pobierze nową wersję w tle i uruchomi instalator po zamknięciu bez ponownego otwierania Kart."}</Typography.Text>
+    </Space>}
+    {status?.updateText && <Alert className="notice" type="info" showIcon
+      title={status.atExit?"Aktualizacja przy zamykaniu":"Dostępna aktualizacja"}
+      description={status.updateText}
+      action={<Button onClick={()=>void invoke("showUpdateProgress").catch(e=>setError(String(e)))}>Pokaż okno</Button>}/>}
     {status && !status.installed && <Alert className="notice" type="info" showIcon
       title="Tryb testowy — aktualizacje SQL są dostępne po zainstalowaniu ReactKL."/>}
     {status?.publicationError && <Alert className="notice" type="warning" showIcon
@@ -3073,7 +3104,7 @@ function UpdatePanel(){
             Opublikuj instalator na serwerze SQL
           </Button>}
         {!status?.isServer && <Button type="primary" loading={busy}
-          disabled={!data?.release?.newer} onClick={install}>Pobierz i zainstaluj</Button>}
+          disabled={!data?.release?.newer} onClick={install}>Wybierz termin instalacji</Button>}
       </Space>
     </Space>
   </Card>;

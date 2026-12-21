@@ -126,6 +126,7 @@ internal sealed partial class ReactWindow : Form
             else
                 await CheckClientUpdateOnStartup();
         };
+        if (!isTreatmentWindow) FormClosed += (_,_) => ClearUpdate();
         FormClosing += async (_, e) =>
         {
             if (treatmentDocument is not null)
@@ -146,7 +147,23 @@ internal sealed partial class ReactWindow : Form
                     foreach (var token in active.Values) token.Cancel();
                 return;
             }
-            if (e.Cancel) return;
+            if (e.Cancel) { restartAfterUpdate=false; return; }
+            if (closingForUpdate)
+            {
+                foreach (var pending in active.Values) pending.Cancel();
+                return;
+            }
+            if (installingUpdate && e.CloseReason == CloseReason.UserClosing) { e.Cancel=true; return; }
+            bool restart=restartAfterUpdate;
+            restartAfterUpdate=false;
+            if ((atExit || restart) && e.CloseReason==CloseReason.UserClosing &&
+                treatmentWindows.Values.Any(w=>!w.IsDisposed))
+            {
+                e.Cancel=true;
+                MessageBox.Show(this,"Przed aktualizacją zapisz lub zamknij otwarte karty leczenia.",
+                    "Karty Leczenia",MessageBoxButtons.OK,MessageBoxIcon.Information);
+                return;
+            }
             if (backupRunning || restoreRunning)
             {
                 e.Cancel = true;
@@ -201,6 +218,7 @@ internal sealed partial class ReactWindow : Form
                                 "Kopia — ograniczona weryfikacja", MessageBoxButtons.OK,
                                 MessageBoxIcon.Warning);
                         closeAfterVerifiedBackup = true;
+                        restartAfterUpdate = restart;
                         BeginInvoke(new Action(Close));
                     }
                     catch (Exception error)
@@ -220,6 +238,12 @@ internal sealed partial class ReactWindow : Form
                     }
                     return;
                 }
+            }
+            if (e.CloseReason==CloseReason.UserClosing && offered is { } release && (atExit || restart))
+            {
+                e.Cancel=true;
+                await InstallOnClose(release,restart);
+                return;
             }
             foreach (var token in active.Values) token.Cancel();
         };
@@ -263,13 +287,13 @@ internal sealed partial class ReactWindow : Form
 
     private async Task CheckClientUpdateOnStartup()
     {
-        if (IsDisposed || !ReactInstallUpdates.IsInstalled) return;
+        if (IsDisposed || !ReactInstallUpdates.IsInstalled || updateMode=="manual") return;
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(15));
         try
         {
             var release = await updates.Check(timeout.Token);
-            if (!IsDisposed && release is { Newer: true })
-                await OfferAndInstallUpdate(release, timeout.Token);
+            if (!IsDisposed && !startupHandled && updateMode!="manual" && release is { Newer: true })
+                Offer(release,updateMode=="exit");
         }
         catch (Exception ex)
         {
@@ -277,53 +301,6 @@ internal sealed partial class ReactWindow : Form
             if (!IsDisposed)
                 MessageBox.Show(this, ex.Message, "Aktualizacja Karty Leczenia",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
-    }
-
-    private async Task<object> OfferAndInstallUpdate(ReactUpdateInfo release, CancellationToken token)
-    {
-        if (backupRunning || restoreRunning)
-            throw new InvalidOperationException("Zakończ archiwizację lub odtwarzanie przed aktualizacją.");
-        if (installingUpdate || closingForUpdate)
-            throw new InvalidOperationException("Aktualizacja jest już pobierana.");
-        installingUpdate = true;
-        string? file = null;
-        string stage = "sprawdzanie publikacji SQL";
-        try
-        {
-            if (MessageBox.Show(this,
-                $"Dostępna wersja: {release.Version}. Obecna wersja: {release.CurrentVersion}.\n\nPobrać i uruchomić instalator?",
-                "Aktualizacja Karty Leczenia", MessageBoxButtons.YesNo, MessageBoxIcon.Information,
-                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
-                return new { started = false };
-
-            UseWaitCursor = true;
-            var current = await updates.Check(token);
-            if (current is null || current.ReleaseId != release.ReleaseId ||
-                !current.Newer || !string.Equals(current.Sha256, release.Sha256, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("Publikacja zmieniła się. Sprawdź wersję ponownie.");
-            stage = "pobieranie i weryfikacja instalatora";
-            file = await updates.Download(current, token);
-            token.ThrowIfCancellationRequested();
-            if (backupRunning || restoreRunning)
-                throw new InvalidOperationException("Zakończ archiwizację lub odtwarzanie przed aktualizacją.");
-            if (IsDisposed || Disposing) return new { started = false };
-            stage = "uruchamianie instalatora w Windows";
-            ReactUpdateService.Start(file);
-            closingForUpdate = true;
-            BeginInvoke(new Action(Close));
-            return new { started = true, version = current.Version };
-        }
-        catch (Exception ex) when (!token.IsCancellationRequested)
-        {
-            throw new InvalidOperationException($"Aktualizacja — {stage}. {ex.Message}", ex);
-        }
-        finally
-        {
-            installingUpdate = false;
-            if (!IsDisposed) UseWaitCursor = false;
-            if (file is not null && !closingForUpdate)
-                ReactUpdateService.DeleteDownloadFolder(Path.GetDirectoryName(file)!);
         }
     }
 
@@ -804,6 +781,24 @@ internal sealed partial class ReactWindow : Form
         }
         if (action == "getProgramVersion")
             return new { version = ReactUpdateService.CurrentVersion };
+        if (action == "showUpdateProgress")
+        {
+            if (offered is { } pendingOffer) Offer(pendingOffer,false);
+            return new { visible=offered is not null };
+        }
+        if (action == "setUpdateMode")
+        {
+            if (installingUpdate || closingForUpdate || ReactInstallUpdates.IsServer || !ReactInstallUpdates.IsInstalled)
+                throw new InvalidOperationException("Nie można teraz zmienić trybu aktualizacji.");
+            string mode=ReadTextField(root,"mode",12);
+            ClientUpdates.Save(mode);
+            updateMode=mode;
+            if (mode!="exit") ClearUpdate();
+            else if (offered is not null) Schedule();
+            else if (checkedUpdate is {Newer:true} known) Offer(known,true);
+            else { startupHandled=false; await CheckClientUpdateOnStartup(); }
+            return new { saved=true };
+        }
         if (action == "getUpdateStatus")
             return new
             {
@@ -812,6 +807,7 @@ internal sealed partial class ReactWindow : Form
                 pending = ReactInstallUpdates.HasPendingPublication,
                 installedVersion = ReactInstallUpdates.InstalledVersion,
                 server = ReactInstallUpdates.Server ?? "",
+                updateMode, updateText, atExit,
                 publicationError = startupPublicationError
             };
         if (action == "publishPendingUpdate")
@@ -840,7 +836,10 @@ internal sealed partial class ReactWindow : Form
             if (release is null || !release.Newer || !Guid.TryParse(expectedId, out var releaseId) ||
                 release.ReleaseId != releaseId)
                 throw new InvalidOperationException("Sprawdź ponownie dostępność aktualizacji w SQL.");
-            return await OfferAndInstallUpdate(release, token);
+            if (ReactInstallUpdates.IsServer || installingUpdate || closingForUpdate || backupRunning || restoreRunning)
+                throw new InvalidOperationException("Aktualizacja jest teraz niedostępna.");
+            Offer(release,false);
+            return new { offered=true };
         }
         if (action == "chooseRestoreFile")
         {
@@ -1998,6 +1997,8 @@ internal sealed partial class ReactWindow : Form
 
     private void OpenTreatmentWindow(DocumentData document, string key, string shortPayer)
     {
+        if (installingUpdate || closingForUpdate)
+            throw new InvalidOperationException("Trwa instalacja aktualizacji.");
         var window = new ReactWindow(document, key, web.CoreWebView2.Environment, shortPayer);
         treatmentWindows.Add(key, window);
         window.FormClosed += (_, _) => treatmentWindows.Remove(key);
